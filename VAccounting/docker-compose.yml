@@ -1,0 +1,13 @@
+services:
+  vaccounting:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - vaccounting-data:/data      # database and daily backups live here
+    environment:
+      # Set to 1 when you serve the app over HTTPS behind a reverse proxy
+      VACCOUNTING_SECURE_COOKIE: "0"
+    restart: unless-stopped
+volumes:
+  vaccounting-data:
