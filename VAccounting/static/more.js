@@ -25,7 +25,7 @@ LIVE["att-upload"] = (t, ev) => {
   rd.readAsDataURL(f);
 };
 ACT["att-dl"] = async (el) => {
-  const res = await fetch(`/api/attachments/${el.dataset.id}/download`, { credentials: "same-origin" });
+  const res = await fetch(`/api/attachments/${el.dataset.id}/download`, { credentials: "same-origin", headers: bookHdr() });
   if (!res.ok) throw new Error("Could not download the file");
   const a = document.createElement("a"); a.href = URL.createObjectURL(await res.blob()); a.download = el.dataset.name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);

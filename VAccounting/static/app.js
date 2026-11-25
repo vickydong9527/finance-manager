@@ -15,13 +15,15 @@ const today = () => isoDate(new Date());
 const addDays = (iso, n) => { const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n); return isoDate(d); };
 const fmtDate = (iso) => { if (!iso) return ""; const [y, m, d] = iso.slice(0, 10).split("-"); return `${m}/${d}/${y}`; };
 const badge = (st) => `<span class="badge ${esc(st)}">${esc({ open: "Open", partial: "Partial", overdue: "Overdue", paid: "Paid", void: "Void" }[st] || st)}</span>`;
-const S = { user: null, company: null, accounts: [], customers: [], vendors: [], items: [], projects: [], taxRates: [] };
+const S = { user: null, company: null, books: [], book: null, accounts: [], customers: [], vendors: [], items: [], projects: [], taxRates: [] };
+const isHome = () => !!S.company && S.company.kind === "household";
 const can = { write: () => S.user && S.user.role !== "viewer", admin: () => S.user && S.user.role === "admin" };
 
+const bookHdr = () => (localStorage.getItem("vacc_book") ? { "X-Book": localStorage.getItem("vacc_book") } : {});
 async function api(method, path, body) {
   const res = await fetch("/api" + path, {
     method, credentials: "same-origin",
-    headers: { "Content-Type": "application/json", "X-Requested-With": "vaccounting" },
+    headers: { "Content-Type": "application/json", "X-Requested-With": "vaccounting", ...bookHdr() },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   let data = {};
@@ -57,7 +59,8 @@ const acct = {
   revenue: () => S.accounts.filter((a) => a.type === "revenue" && a.active),
   expense: () => S.accounts.filter((a) => (a.type === "expense" || (a.type === "asset" && ["fixed", "other"].includes(a.subtype))) && a.active),
   bank: () => S.accounts.filter((a) => a.subtype === "bank" && a.active),
-  pay: () => S.accounts.filter((a) => ["bank", "creditcard"].includes(a.subtype) && a.active),
+  pay: () => S.accounts.filter((a) => ["bank", "creditcard", "cash"].includes(a.subtype) && a.active),
+  receive: () => S.accounts.filter((a) => ["bank", "cash", "undeposited"].includes(a.subtype) && a.active),
   all: () => S.accounts.filter((a) => a.active),
 };
 const formData = (form) => {
@@ -135,9 +138,19 @@ ACT["close-modal"] = () => closeModal();
 async function boot() {
   try {
     const st = await api("GET", "/status");
-    if (st.user) { S.user = st.user; S.company = st.company; await loadRefs(); showShell(); }
-    else showAuth(st.setup_required);
+    if (st.user && st.book) {
+      Object.assign(S, { user: st.user, books: st.books, book: st.book, company: st.company });
+      localStorage.setItem("vacc_book", st.book.id);
+      await loadRefs(); showShell();
+    } else if (st.user) {
+      $("#app").innerHTML = `<div class="spinner">You do not have access to any book yet. Ask an admin to add you, then <a href="#" data-act="logout">sign in again</a>.</div>`;
+    } else showAuth(st.setup_required);
   } catch (err) { $("#app").innerHTML = `<div class="spinner">Cannot reach the server: ${esc(err.message)}</div>`; }
+}
+async function switchBook(id) {
+  localStorage.setItem("vacc_book", id);
+  location.hash = "#/dashboard";
+  await boot();
 }
 async function loadRefs() {
   const [accounts, contacts, company, items, projects, taxRates] = await Promise.all([api("GET", "/accounts"), api("GET", "/contacts"), api("GET", "/company"), api("GET", "/items"), api("GET", "/projects"), api("GET", "/tax-rates")]);
@@ -151,8 +164,9 @@ function showAuth(setup) {
     <div class="ledger-lines"><div><span>Receivables</span><span>$18,420.00</span></div><div><span>Payables</span><span>($6,115.40)</span></div><div><span>Net position</span><span>$12,304.60</span></div></div></div>
     <small style="color:#7f95a0">US GAAP-style chart of accounts · sales tax · 1099 tracking</small></div>`;
   const form = setup
-    ? `<form data-form="setup" class="stack"><h2>Set up your company</h2><p class="muted" style="margin:0">Create the first admin account. You can invite your team later.</p>
-        ${F("Company name", "company_name", "", "required autofocus")}
+    ? `<form data-form="setup" class="stack"><h2>Let’s get started</h2><p class="muted" style="margin:0">Create your login and your first set of books. You can add more books later: another company, or a family budget.</p>
+        ${FS("What are these books for?", "kind", '<option value="business">A business (invoices, bills, cash, payroll)</option><option value="household">My family (income, spending, budget)</option>')}
+        ${F("Name of the company or family", "company_name", "", "required autofocus")}
         <div class="grid">${F("Your name", "name", "", "required")}${F("State (2 letters)", "state", "", 'maxlength="2" placeholder="MA"')}</div>
         ${F("Email", "email", "", "required autocomplete=username", "email")}${F("Password (8+ characters)", "password", "", "required minlength=8 autocomplete=new-password", "password")}
         <button class="btn primary" style="width:100%;justify-content:center">Create company</button></form>`
@@ -161,21 +175,33 @@ function showAuth(setup) {
         <button class="btn primary" style="width:100%;justify-content:center">Sign in</button></form>`;
   $("#app").innerHTML = `<div class="auth">${art}<div class="form">${form}</div></div>`;
 }
-FORMS.login = async (f, d) => { const r = await api("POST", "/auth/login", d); S.user = r.user; S.company = r.company; await loadRefs(); showShell(); };
-FORMS.setup = async (f, d) => { const r = await api("POST", "/auth/setup", d); S.user = r.user; S.company = r.company; await loadRefs(); location.hash = "#/dashboard"; showShell(); };
+FORMS.login = async (f, d) => { await api("POST", "/auth/login", d); await boot(); };
+FORMS.setup = async (f, d) => { localStorage.removeItem("vacc_book"); await api("POST", "/auth/setup", d); location.hash = "#/dashboard"; await boot(); };
 ACT.logout = async () => { await api("POST", "/auth/logout").catch(() => {}); S.user = null; location.hash = ""; boot(); };
 
 // ---------------------------------------------------------------- shell & router
-const NAV = [
-  ["Overview", [["dashboard", "Dashboard"]]],
-  ["Sales", [["estimates", "Estimates"], ["invoices", "Invoices"], ["customers", "Customers"], ["products", "Products & stock"]]],
-  ["Purchases", [["bills", "Bills"], ["expenses", "Expenses"], ["vendors", "Vendors"]]],
-  ["Accounting", [["projects", "Projects"], ["accounts", "Chart of accounts"], ["banking", "Banking"], ["journal", "Journal"], ["recurring", "Recurring"], ["reports", "Reports"]]],
+const NAV_BUSINESS = [
+  ["Today", [["dashboard", "Home"]]],
+  ["Sales & cash", [["cash", "Daily sales & cash"], ["invoices", "Invoices"], ["estimates", "Estimates"], ["customers", "Customers"]]],
+  ["Spending", [["expenses", "Expenses"], ["bills", "Bills to pay"], ["vendors", "Vendors"]]],
+  ["Bank", [["banking", "Bank matching"], ["transfers", "Transfers"]]],
+  ["Stock & jobs", [["products", "Products & stock"], ["projects", "Projects"]]],
+  ["Reports", [["reports", "All reports"]]],
+  ["For your accountant", [["accounts", "Chart of accounts"], ["journal", "Journal"], ["recurring", "Repeating items"]], true],
   ["Company", [["settings", "Settings"]]],
 ];
+const NAV_HOUSEHOLD = [
+  ["Today", [["dashboard", "Home"]]],
+  ["Money", [["expenses", "Spending"], ["income", "Income"], ["transfers", "Transfers"], ["budget", "Budget"]]],
+  ["Accounts", [["money", "Accounts & net worth"], ["banking", "Bank matching"]]],
+  ["Reports", [["reports", "All reports"]]],
+  ["Book", [["settings", "Settings"]]],
+];
+const navFor = () => (isHome() ? NAV_HOUSEHOLD : NAV_BUSINESS);
 function showShell() {
-  $("#app").innerHTML = `<div class="shell"><aside class="side" id="side"><div class="brand">VAccounting<small>${esc(S.company.name)}</small></div>
-    <nav class="nav">${NAV.map(([t, items]) => `<div class="nav-group"><div class="nav-title">${t}</div>${items.map(([k, l]) => `<a href="#/${k}" data-nav="${k}">${l}</a>`).join("")}</div>`).join("")}</nav>
+  $("#app").innerHTML = `<div class="shell"><aside class="side" id="side"><div class="brand">VAccounting</div>
+    <div class="bookswitch"><select id="book-select" data-live="book-switch" aria-label="Switch books">${S.books.map((b) => `<option value="${b.id}" ${b.id === S.book.id ? "selected" : ""}>${b.kind === "household" ? "🏠" : "🏢"} ${esc(b.name)}</option>`).join("")}<option value="__new__">＋ New books…</option></select></div>
+    <nav class="nav">${navFor().map(([t, items, fold]) => { const links = items.map(([k, l]) => `<a href="#/${k}" data-nav="${k}">${l}</a>`).join(""); return fold ? `<details class="nav-group fold"><summary class="nav-title">${t}</summary>${links}</details>` : `<div class="nav-group"><div class="nav-title">${t}</div>${links}</div>`; }).join("")}</nav>
     <div class="me"><div>${esc(S.user.name)}</div><div class="muted" style="margin-bottom:6px">${esc(S.user.role)}</div><button data-act="logout">Sign out</button></div></aside>
     <main class="main" id="main"></main></div>`;
   route();
@@ -195,6 +221,7 @@ async function route() {
   const side = $("#side"); if (side) side.classList.remove("open");
   const seg = path.split("/")[1];
   $$("[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === seg));
+  $$("details.nav-group").forEach((d) => { if ($("a.on", d)) d.open = true; });
   for (const [re, fn] of ROUTES) {
     const m = path.match(re);
     if (m) {
@@ -240,26 +267,5 @@ function barChart(series) {
   });
   return s + "</svg>";
 }
-page(/^\/dashboard$/, async () => {
-  const d = await api("GET", "/dashboard");
-  const empty = !d.series.some((s) => s.revenue || s.expense) && !d.ar && !d.ap && !d.cash;
-  const dueRows = (arr, kind) => arr.length ? arr.map((x) => `<div class="row spread" style="padding:7px 0;border-bottom:1px solid var(--rule-soft)"><div><a href="#/${kind}/${x.id}">${esc(x.number)}</a> <span class="muted">${esc(x.customer_name || x.vendor_name)}</span><div class="muted" style="font-size:12px">${x.status === "overdue" ? `<span class="neg">${x.days_overdue} days overdue</span>` : "Due " + fmtDate(x.due_date)}</div></div><div class="num">${money(x.balance)}</div></div>`).join("") : `<div class="muted" style="padding:10px 0">Nothing due in the next 14 days.</div>`;
-  const maxExp = Math.max(1, ...d.top_expenses.map((e) => e.amount));
-  const lowStock = (d.low_stock || []).length ? `<div class="alert warn"><strong>Low stock:</strong> ${d.low_stock.map((i) => `<a href="#/products">${esc(i.name)}</a> (${i.qty} left)`).join(", ")}</div>` : "";
-  return pageTop("Dashboard", `Fiscal year to date since ${fmtDate(d.ytd.since)}`, can.write() ? `<a class="btn" href="#/expenses?new=1">Add expense</a><a class="btn" href="#/bills/new">Enter bill</a><a class="btn primary" href="#/invoices/new">New invoice</a>` : "") +
-    (empty ? `<div class="panel" style="margin-bottom:20px"><div class="empty"><h3>Your books are empty</h3><p>Create your first customer and invoice, or explore with sample data.</p>${can.admin() ? `<button class="btn" data-act="load-demo">Load sample data</button>` : ""}</div></div>` : "") +
-    `<div class="stack">${lowStock}<div class="hero"><div class="panel cash"><div class="label">Cash in bank</div><div class="big">${USD.format(d.cash)}</div>
-      <div class="ruled">${d.cash_accounts.map((a) => `<div><span>${esc(a.name)}</span><span class="num">${money(a.balance)}</span></div>`).join("")}<div class="net"><span>Receivable − payable</span><span class="num">${money(d.ar - d.ap)}</span></div></div></div>
-      <div class="kpis">
-        <div class="panel kpi"><div class="t">Owed to you</div><div class="v">${USD.format(d.ar)}</div><div class="s">${d.ar_overdue ? `<span class="neg">${moneyTxt(d.ar_overdue)} overdue</span>` : "Nothing overdue"} · ${d.ar_count} open</div></div>
-        <div class="panel kpi"><div class="t">You owe</div><div class="v">${USD.format(d.ap)}</div><div class="s">${d.ap_overdue ? `<span class="neg">${moneyTxt(d.ap_overdue)} overdue</span>` : "Nothing overdue"} · ${d.ap_count} open</div></div>
-        <div class="panel kpi"><div class="t">This month · net income</div><div class="v ${d.month.net < 0 ? "neg" : ""}">${USD.format(d.month.net)}</div><div class="s">${moneyTxt(d.month.revenue)} revenue · ${moneyTxt(d.month.expense)} expenses</div></div>
-        <div class="panel kpi"><div class="t">Year to date · net income</div><div class="v ${d.ytd.net < 0 ? "neg" : ""}">${USD.format(d.ytd.net)}</div><div class="s">${moneyTxt(d.ytd.revenue)} revenue · Sales tax owed ${moneyTxt(d.sales_tax_payable)}</div></div>
-      </div></div>
-      <div class="cols-2"><div class="panel"><div class="hd"><h2>Revenue and expenses</h2><div class="legend"><span><i style="background:#17624f"></i>Revenue</span><span><i style="background:#9aa8ae"></i>Expenses</span></div></div><div class="bd">${barChart(d.series)}</div></div>
-      <div class="panel"><div class="hd"><h2>Top expenses YTD</h2></div><div class="bd">${d.top_expenses.length ? d.top_expenses.map((e) => `<div class="bar-row"><span>${esc(e.name)}</span><span class="num">${moneyTxt(e.amount)}</span><div class="track"><b style="width:${(e.amount / maxExp) * 100}%"></b></div></div>`).join("") : `<div class="muted">No expenses recorded yet.</div>`}</div></div></div>
-      <div class="cols-2" style="grid-template-columns:1fr 1fr"><div class="panel"><div class="hd"><h2>Customer invoices due soon</h2><a href="#/invoices?status=unpaid">View all</a></div><div class="bd">${dueRows(d.invoices_due, "invoices")}</div></div>
-      <div class="panel"><div class="hd"><h2>Bills to pay soon</h2><a href="#/bills?status=unpaid">View all</a></div><div class="bd">${dueRows(d.bills_due, "bills")}</div></div></div></div>`;
-});
 ACT["load-demo"] = async () => { await api("POST", "/demo"); toast("Sample data loaded"); await refreshAll(); };
 

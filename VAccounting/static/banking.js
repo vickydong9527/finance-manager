@@ -137,7 +137,7 @@ LIVE.imp = (t) => {
   else if (t.closest("#imp-map") && t.id !== "imp-auto") { clearTimeout(IMP.timer); IMP.timer = setTimeout(impPreview, 150); }
 };
 ACT["sample-csv"] = async (el) => {
-  const res = await fetch(`/api/bank/${el.dataset.aid}/sample-csv`, { credentials: "same-origin" });
+  const res = await fetch(`/api/bank/${el.dataset.aid}/sample-csv`, { credentials: "same-origin", headers: bookHdr() });
   if (!res.ok) throw new Error("Could not build the sample file");
   const a = document.createElement("a"); a.href = URL.createObjectURL(await res.blob()); a.download = "sample-statement.csv"; a.click();
 };

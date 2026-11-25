@@ -143,6 +143,15 @@ CREATE TABLE IF NOT EXISTS tax_rates(
 CREATE TABLE IF NOT EXISTS budgets(
   account_id INTEGER NOT NULL REFERENCES accounts(id), fiscal_year INTEGER NOT NULL, amount INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(account_id, fiscal_year));
+CREATE TABLE IF NOT EXISTS daily_sales(
+  id INTEGER PRIMARY KEY, date TEXT NOT NULL, amount INTEGER NOT NULL, tax_rate REAL NOT NULL DEFAULT 0, tax INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL,
+  method TEXT NOT NULL, account_id INTEGER NOT NULL REFERENCES accounts(id), memo TEXT, voided INTEGER NOT NULL DEFAULT 0, journal_id INTEGER, created_by INTEGER, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deposits(
+  id INTEGER PRIMARY KEY, date TEXT NOT NULL, source TEXT NOT NULL, amount INTEGER NOT NULL, fee INTEGER NOT NULL DEFAULT 0,
+  bank_account_id INTEGER NOT NULL REFERENCES accounts(id), memo TEXT, voided INTEGER NOT NULL DEFAULT 0, journal_id INTEGER, created_by INTEGER, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS drawer_counts(
+  id INTEGER PRIMARY KEY, date TEXT NOT NULL, expected INTEGER NOT NULL, counted INTEGER NOT NULL, difference INTEGER NOT NULL, adjusted INTEGER NOT NULL DEFAULT 0,
+  note TEXT, journal_id INTEGER, created_by INTEGER, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_att_entity ON attachments(entity, entity_id);
 CREATE INDEX IF NOT EXISTS ix_jl_account ON journal_lines(account_id);
 CREATE INDEX IF NOT EXISTS ix_jl_entry ON journal_lines(entry_id);
@@ -156,6 +165,8 @@ CREATE INDEX IF NOT EXISTS ix_pay_doc ON payments(kind, doc_id);
 DEFAULT_ACCOUNTS = [
     ("1000", "Checking", "asset", "bank", 0),
     ("1010", "Savings", "asset", "bank", 0),
+    ("1050", "Cash on Hand", "asset", "cash", 0),
+    ("1060", "Undeposited Funds", "asset", "undeposited", 0),
     ("1100", "Accounts Receivable", "asset", "ar", 1),
     ("1300", "Prepaid Expenses", "asset", "other", 0),
     ("1500", "Equipment", "asset", "fixed", 0),
@@ -190,7 +201,44 @@ DEFAULT_ACCOUNTS = [
     ("6130", "Depreciation", "expense", "opex", 0),
     ("6140", "Repairs & Maintenance", "expense", "opex", 0),
     ("6150", "Taxes & Licenses", "expense", "opex", 0),
+    ("6160", "Cash Over/Short", "expense", "opex", 0),
     ("6900", "Other Expenses", "expense", "opex", 0),
+]
+
+HOUSEHOLD_ACCOUNTS = [
+    ("1000", "Checking", "asset", "bank", 0),
+    ("1010", "Savings", "asset", "bank", 0),
+    ("1050", "Cash Wallet", "asset", "cash", 0),
+    ("1500", "Home & Property", "asset", "fixed", 0),
+    ("1510", "Vehicles", "asset", "fixed", 0),
+    ("1600", "Retirement & Investments", "asset", "other", 0),
+    ("2100", "Credit Card", "liability", "creditcard", 0),
+    ("2500", "Mortgage", "liability", "other", 0),
+    ("2510", "Car Loan", "liability", "other", 0),
+    ("2520", "Student Loans", "liability", "other", 0),
+    ("3000", "Opening Balance Equity", "equity", "equity", 0),
+    ("3900", "Retained Earnings", "equity", "retained", 1),
+    ("4000", "Salary & Wages", "revenue", "sales", 0),
+    ("4100", "Side Income", "revenue", "sales", 0),
+    ("4200", "Interest & Dividends", "revenue", "other", 0),
+    ("4900", "Other Income", "revenue", "other", 0),
+    ("6000", "Housing (rent or mortgage)", "expense", "opex", 0),
+    ("6010", "Utilities & Internet", "expense", "opex", 0),
+    ("6020", "Groceries", "expense", "opex", 0),
+    ("6030", "Dining Out", "expense", "opex", 0),
+    ("6040", "Transportation & Gas", "expense", "opex", 0),
+    ("6050", "Health & Medical", "expense", "opex", 0),
+    ("6060", "Insurance", "expense", "opex", 0),
+    ("6070", "Childcare & Education", "expense", "opex", 0),
+    ("6080", "Entertainment", "expense", "opex", 0),
+    ("6090", "Shopping", "expense", "opex", 0),
+    ("6100", "Personal Care", "expense", "opex", 0),
+    ("6110", "Travel", "expense", "opex", 0),
+    ("6120", "Gifts & Donations", "expense", "opex", 0),
+    ("6130", "Subscriptions", "expense", "opex", 0),
+    ("6140", "Pets", "expense", "opex", 0),
+    ("6150", "Taxes & Fees", "expense", "opex", 0),
+    ("6900", "Other Spending", "expense", "opex", 0),
 ]
 
 # --------------------------------------------------------------------------- helpers
@@ -207,9 +255,10 @@ class Raw:
         self.data, self.ctype, self.filename = data, ctype, filename
 
 
-def connect():
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DB_PATH, timeout=15)
+def connect(path=None):
+    p = Path(path or DB_PATH)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(p), timeout=15)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA journal_mode=WAL")
@@ -224,19 +273,140 @@ def migrate(db):
         db.execute("ALTER TABLE journal_lines ADD COLUMN recon_id INTEGER")
     for tbl, col, ddl in [("invoice_items", "item_id", "INTEGER"), ("bill_items", "item_id", "INTEGER"), ("bill_items", "qty", "REAL"),
                           ("invoices", "project_id", "INTEGER"), ("bills", "project_id", "INTEGER"), ("expenses", "project_id", "INTEGER"),
-                          ("contacts", "tax_rate_id", "INTEGER")]:
+                          ("contacts", "tax_rate_id", "INTEGER"), ("company", "kind", "TEXT NOT NULL DEFAULT 'business'")]:
         if col not in {r[1] for r in db.execute(f"PRAGMA table_info({tbl})")}:
             db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
+    co = db.execute("SELECT kind FROM company").fetchone()
+    if co and co["kind"] == "business":  # existing business: add the cash accounts introduced later
+        ensure_account(db, "1050", "Cash on Hand", "asset", "cash")
+        ensure_account(db, "1060", "Undeposited Funds", "asset", "undeposited")
+        code_account(db, "6160", "Cash Over/Short", "expense", "opex")
     db.execute("CREATE INDEX IF NOT EXISTS ix_jl_recon ON journal_lines(account_id, recon_id)")
     db.execute("CREATE INDEX IF NOT EXISTS ix_bl_acc ON bank_lines(account_id, status)")
 
 
-def init_db():
-    db = connect()
+def init_book_db(path):
+    db = connect(path)
     db.executescript(SCHEMA)
     migrate(db)
     db.commit()
     db.close()
+
+
+def init_db():
+    init_book_db(DB_PATH)
+
+
+# ---- registry: people, books (separate ledgers), and who may open which
+
+DATA_DIR = Path(DB_PATH).parent
+REG_PATH = Path(os.environ.get("VACCOUNTING_REGISTRY") or DATA_DIR / "registry.db")
+REG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, pw_hash TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS books(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('business','household')), path TEXT NOT NULL,
+  archived INTEGER NOT NULL DEFAULT 0, created_by INTEGER, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS memberships(
+  user_id INTEGER NOT NULL REFERENCES users(id), book_id INTEGER NOT NULL REFERENCES books(id),
+  role TEXT NOT NULL CHECK(role IN ('admin','accountant','viewer')), active INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(user_id, book_id));
+"""
+_READY = set()
+_READY_LOCK = threading.Lock()
+
+
+def reg_connect():
+    REG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(REG_PATH), timeout=15)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    return db
+
+
+def rel_path(p):
+    try:
+        return str(Path(p).resolve().relative_to(DATA_DIR.resolve()))
+    except ValueError:
+        return str(Path(p).resolve())
+
+
+def book_path(row):
+    p = Path(row["path"])
+    return p if p.is_absolute() else DATA_DIR / p
+
+
+def book_ready(path):
+    with _READY_LOCK:
+        if str(path) not in _READY:
+            init_book_db(path)
+            _READY.add(str(path))
+
+
+def book_connect(row):
+    p = book_path(row)
+    book_ready(p)
+    return connect(p)
+
+
+def init_registry():
+    db = reg_connect()
+    db.executescript(REG_SCHEMA)
+    if not db.execute("SELECT COUNT(*) FROM users").fetchone()[0] and Path(DB_PATH).exists():
+        init_book_db(DB_PATH)  # an existing single-company database becomes the first book
+        old = connect(DB_PATH)
+        users = old.execute("SELECT * FROM users").fetchall()
+        if users:
+            for u in users:
+                db.execute("INSERT INTO users(id,email,name,pw_hash,active,created_at) VALUES(?,?,?,?,?,?)", (u["id"], u["email"], u["name"], u["pw_hash"], u["active"], u["created_at"]))
+            co = old.execute("SELECT name, kind FROM company").fetchone()
+            bid = db.execute("INSERT INTO books(name,kind,path,created_by,created_at) VALUES(?,?,?,?,?)", (co["name"] if co else "My company", co["kind"] if co else "business", rel_path(DB_PATH), users[0]["id"], now())).lastrowid
+            for u in users:
+                db.execute("INSERT INTO memberships(user_id,book_id,role,active) VALUES(?,?,?,?)", (u["id"], bid, u["role"], u["active"]))
+        old.close()
+    db.commit()
+    db.close()
+
+
+def user_books(reg, uid):
+    return rows(reg.execute("SELECT b.id, b.name, b.kind, b.path, m.role FROM memberships m JOIN books b ON b.id=m.book_id WHERE m.user_id=? AND m.active=1 AND b.archived=0 ORDER BY b.id", (uid,)))
+
+
+def resolve_book(reg, user, wanted):
+    books = user_books(reg, user["id"])
+    try:
+        w = int(wanted) if wanted not in (None, "") else None
+    except ValueError:
+        w = None
+    return next((b for b in books if b["id"] == w), books[0] if books else None)
+
+
+def ensure_book_user(db, user, role):
+    """Keep a copy of the signed-in person inside the book, so names on entries and the audit log resolve."""
+    r = db.execute("SELECT email, name, role, active FROM users WHERE id=?", (user["id"],)).fetchone()
+    if not r:
+        db.execute("INSERT INTO users(id,email,name,pw_hash,role,active,created_at) VALUES(?,?,?,?,?,1,?)", (user["id"], user["email"], user["name"], "-", role, now()))
+    elif (r["email"], r["name"], r["role"], r["active"]) != (user["email"], user["name"], role, 1):
+        db.execute("UPDATE users SET email=?, name=?, role=?, active=1 WHERE id=?", (user["email"], user["name"], role, user["id"]))
+    else:
+        return
+    db.commit()
+
+
+def create_book(reg, name, kind, uid):
+    n = reg.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+    bid = reg.execute("INSERT INTO books(name,kind,path,created_by,created_at) VALUES(?,?,?,?,?)", (name, kind, "", uid, now())).lastrowid
+    path = rel_path(DB_PATH) if n == 0 else rel_path(DATA_DIR / "books" / f"book-{bid}.db")
+    reg.execute("UPDATE books SET path=? WHERE id=?", (path, bid))
+    reg.execute("INSERT INTO memberships(user_id,book_id,role) VALUES(?,?,'admin')", (uid, bid))
+    return reg.execute("SELECT * FROM books WHERE id=?", (bid,)).fetchone()
+
+
+def seed_book(db, name, kind, state=None, tax_rate=0.0):
+    db.execute("INSERT INTO company(id,name,state,default_tax_rate,kind) VALUES(1,?,?,?,?)", (name, state, tax_rate, kind))
+    db.executemany("INSERT INTO accounts(code,name,type,subtype,is_system) VALUES(?,?,?,?,?)", DEFAULT_ACCOUNTS if kind == "business" else HOUSEHOLD_ACCOUNTS)
 
 
 def now():
@@ -673,7 +843,7 @@ def record_payment(db, kind, doc_id, body, uid):
     bal = doc["total"] - doc["paid"]
     if amt > bal:
         raise ApiError(400, f"Amount exceeds the balance due (${D(bal):,.2f})")
-    acc = get_account(db, body.get("account_id"), ("bank",) if kind == "invoice" else ("bank", "creditcard"),
+    acc = get_account(db, body.get("account_id"), ("bank", "cash", "undeposited") if kind == "invoice" else ("bank", "creditcard", "cash"),
                       "Deposit account" if kind == "invoice" else "Paid from account")
     method = text(body, "method", 30)
     if kind == "invoice":
@@ -697,7 +867,7 @@ def create_expense(db, body, uid):
     if amt <= 0:
         raise ApiError(400, "Amount must be greater than zero")
     cat = get_account(db, body.get("account_id"), ("expense", "asset"), "Category")
-    pay = get_account(db, body.get("pay_account_id"), ("bank", "creditcard"), "Paid from")
+    pay = get_account(db, body.get("pay_account_id"), ("bank", "creditcard", "cash"), "Paid from")
     vid = body.get("vendor_id") or None
     if vid and not db.execute("SELECT 1 FROM contacts WHERE id=? AND kind='vendor'", (vid,)).fetchone():
         raise ApiError(400, "Vendor not found")
@@ -726,8 +896,9 @@ def route(method, pattern, role="auth"):
 
 
 class Ctx:
-    def __init__(self, db, user, body, q, p, ip):
+    def __init__(self, db, user, body, q, p, ip, reg=None, book=None):
         self.db, self.user, self.body, self.q, self.p, self.ip = db, user, body, q, p, ip
+        self.reg, self.book = reg, book
         self.set_cookie = None
         self.clear_cookie = False
 
@@ -743,16 +914,21 @@ class Ctx:
 _FAILS = {}
 
 
-def new_session(db, uid):
+def new_session(reg, uid):
     tok = secrets.token_urlsafe(32)
-    db.execute("INSERT INTO sessions(token_hash,user_id,expires) VALUES(?,?,?)",
-               (hashlib.sha256(tok.encode()).hexdigest(), uid, time.time() + SESSION_TTL))
-    db.execute("DELETE FROM sessions WHERE expires<?", (time.time(),))
+    reg.execute("INSERT INTO sessions(token_hash,user_id,expires) VALUES(?,?,?)",
+                (hashlib.sha256(tok.encode()).hexdigest(), uid, time.time() + SESSION_TTL))
+    reg.execute("DELETE FROM sessions WHERE expires<?", (time.time(),))
     return tok
 
 
 def user_out(u):
-    return {"id": u["id"], "email": u["email"], "name": u["name"], "role": u["role"], "active": bool(u["active"])}
+    keys = u.keys()
+    return {"id": u["id"], "email": u["email"], "name": u["name"], "role": u["role"] if "role" in keys else None, "active": bool(u["active"]) if "active" in keys else True}
+
+
+def books_out(reg, uid):
+    return [{"id": b["id"], "name": b["name"], "kind": b["kind"], "role": b["role"]} for b in user_books(reg, uid)]
 
 
 def company_out(db):
@@ -764,30 +940,45 @@ def company_out(db):
 
 @route("GET", "/api/status", "public")
 def r_status(c):
-    n = c.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    return {"setup_required": n == 0, "user": user_out(c.user) if c.user else None,
-            "company": company_out(c.db) if c.user else None}
+    n = c.reg.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    out = {"setup_required": n == 0, "user": None, "company": None, "books": [], "book": None}
+    if c.user:
+        out["user"] = user_out(c.user)
+        out["books"] = books_out(c.reg, c.user["id"])
+        if c.book and c.db is not None:
+            out["book"] = {"id": c.book["id"], "name": c.book["name"], "kind": c.book["kind"], "role": c.book["role"]}
+            out["company"] = company_out(c.db)
+    return out
 
 
 @route("POST", "/api/auth/setup", "public")
 def r_setup(c):
-    if c.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
+    if c.reg.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
         raise ApiError(403, "Setup has already been completed")
     b = c.body
-    name, email, pw, co = need(b, "name", "Your name"), need(b, "email", "Email").lower(), need(b, "password", "Password"), need(b, "company_name", "Company name")
+    name, email, pw, co = need(b, "name", "Your name"), need(b, "email", "Email").lower(), need(b, "password", "Password"), need(b, "company_name", "Name")
+    kind = b.get("kind") or "business"
+    if kind not in ("business", "household"):
+        raise ApiError(400, "Choose business or family books")
     if not valid_email(email):
         raise ApiError(400, "Enter a valid email address")
     if len(str(pw)) < 8:
         raise ApiError(400, "Password must be at least 8 characters")
-    cur = c.db.execute("INSERT INTO users(email,name,pw_hash,role,created_at) VALUES(?,?,?,?,?)", (email, name, hash_pw(pw), "admin", now()))
-    uid = cur.lastrowid
-    c.db.execute("INSERT INTO company(id,name,state,default_tax_rate) VALUES(1,?,?,?)", (co, text(b, "state", 2), float(b.get("default_tax_rate") or 0)))
-    c.db.executemany("INSERT INTO accounts(code,name,type,subtype,is_system) VALUES(?,?,?,?,?)", DEFAULT_ACCOUNTS)
-    c.user = {"id": uid, "name": name}
-    audit(c.db, c.user, "setup", "company", 1, co)
-    c.set_cookie = new_session(c.db, uid)
-    u = c.db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-    return {"user": user_out(u), "company": company_out(c.db)}
+    uid = c.reg.execute("INSERT INTO users(email,name,pw_hash,created_at) VALUES(?,?,?,?)", (email, name, hash_pw(pw), now())).lastrowid
+    book = create_book(c.reg, co, kind, uid)
+    c.reg.commit()
+    db = book_connect(book)
+    try:
+        seed_book(db, co, kind, text(b, "state", 2), float(b.get("default_tax_rate") or 0))
+        user = {"id": uid, "email": email, "name": name, "role": "admin", "active": 1}
+        ensure_book_user(db, user, "admin")
+        audit(db, user, "setup", "company", 1, co)
+        db.commit()
+        company = company_out(db)
+    finally:
+        db.close()
+    c.set_cookie = new_session(c.reg, uid)
+    return {"user": user_out(user), "company": company, "books": books_out(c.reg, uid)}
 
 
 @route("POST", "/api/auth/login", "public")
@@ -797,16 +988,14 @@ def r_login(c):
     cnt, first = _FAILS.get(key, (0, time.time()))
     if cnt >= 5 and time.time() - first < 300:
         raise ApiError(429, "Too many failed attempts. Try again in a few minutes.")
-    u = c.db.execute("SELECT * FROM users WHERE email=? AND active=1", (email,)).fetchone()
+    u = c.reg.execute("SELECT * FROM users WHERE email=? AND active=1", (email,)).fetchone()
     ok = check_pw(str(c.body.get("password") or ""), u["pw_hash"]) if u else (check_pw("x", hash_pw("y")) and False)
     if not ok:
         _FAILS[key] = (cnt + 1, first if cnt else time.time())
         raise ApiError(401, "Incorrect email or password")
     _FAILS.pop(key, None)
-    c.set_cookie = new_session(c.db, u["id"])
-    c.user = u
-    audit(c.db, u, "login")
-    return {"user": user_out(u), "company": company_out(c.db)}
+    c.set_cookie = new_session(c.reg, u["id"])
+    return {"user": user_out(u), "books": books_out(c.reg, u["id"])}
 
 
 @route("POST", "/api/auth/logout", "public")
@@ -815,65 +1004,116 @@ def r_logout(c):
     return {"ok": True}
 
 
-@route("POST", "/api/auth/password")
+@route("POST", "/api/auth/password", "session")
 def r_password(c):
     cur, new = str(c.body.get("current_password") or ""), str(c.body.get("new_password") or "")
-    u = c.db.execute("SELECT * FROM users WHERE id=?", (c.uid,)).fetchone()
+    u = c.reg.execute("SELECT * FROM users WHERE id=?", (c.uid,)).fetchone()
     if not check_pw(cur, u["pw_hash"]):
         raise ApiError(400, "Current password is incorrect")
     if len(new) < 8:
         raise ApiError(400, "New password must be at least 8 characters")
-    c.db.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_pw(new), c.uid))
-    audit(c.db, c.user, "password_change", "user", c.uid)
+    c.reg.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_pw(new), c.uid))
     return {"ok": True}
 
 
-# ---- users & company
+# ---- books: several separate ledgers (companies, family) under one login
+
+@route("GET", "/api/books", "session")
+def r_books(c):
+    return books_out(c.reg, c.uid)
+
+
+@route("POST", "/api/books", "session")
+def r_book_new(c):
+    name = need(c.body, "name", "Name")
+    if len(name) > 80:
+        raise ApiError(400, "Name is too long")
+    kind = c.body.get("kind") or "business"
+    if kind not in ("business", "household"):
+        raise ApiError(400, "Choose business or family books")
+    book = create_book(c.reg, name, kind, c.uid)
+    c.reg.commit()
+    db = book_connect(book)
+    try:
+        seed_book(db, name, kind, text(c.body, "state", 2), float(c.body.get("default_tax_rate") or 0))
+        user = {"id": c.uid, "email": c.user["email"], "name": c.user["name"]}
+        ensure_book_user(db, user, "admin")
+        audit(db, dict(user, role="admin"), "book_create", "company", 1, f"{name} ({kind})")
+        db.commit()
+    finally:
+        db.close()
+    return {"id": book["id"], "name": name, "kind": kind, "role": "admin"}
+
+
+@route("POST", "/api/books/:id/archive", "session")
+def r_book_archive(c):
+    bid = int(c.p["id"])
+    mine = {b["id"]: b for b in user_books(c.reg, c.uid)}
+    if bid not in mine or mine[bid]["role"] != "admin":
+        raise ApiError(403, "Only an admin of that book can archive it")
+    if len(mine) < 2:
+        raise ApiError(409, "This is your only book. Create another one first.")
+    c.reg.execute("UPDATE books SET archived=1 WHERE id=?", (bid,))
+    return {"ok": True}
+
+
+# ---- people in the current book (a person can belong to several books, with a different role in each)
+
+def book_people(c):
+    return rows(c.reg.execute("SELECT u.id, u.email, u.name, m.role, (m.active AND u.active) AS active FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.book_id=? ORDER BY u.name COLLATE NOCASE", (c.book["id"],)))
+
 
 @route("GET", "/api/users", "admin")
 def r_users(c):
-    return [user_out(u) for u in c.db.execute("SELECT * FROM users ORDER BY name").fetchall()]
+    return [dict(p, active=bool(p["active"])) for p in book_people(c)]
 
 
 @route("POST", "/api/users", "admin")
 def r_user_new(c):
     b = c.body
-    email, name, pw = need(b, "email", "Email").lower(), need(b, "name", "Name"), str(need(b, "password", "Password"))
+    email, name = need(b, "email", "Email").lower(), need(b, "name", "Name")
     role = b.get("role", "viewer")
     if role not in ("admin", "accountant", "viewer"):
         raise ApiError(400, "Invalid role")
     if not valid_email(email):
         raise ApiError(400, "Enter a valid email address")
-    if len(pw) < 8:
-        raise ApiError(400, "Password must be at least 8 characters")
-    if c.db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
-        raise ApiError(409, "A user with that email already exists")
-    cur = c.db.execute("INSERT INTO users(email,name,pw_hash,role,created_at) VALUES(?,?,?,?,?)", (email, name, hash_pw(pw), role, now()))
-    audit(c.db, c.user, "user_create", "user", cur.lastrowid, f"{email} ({role})")
-    return {"id": cur.lastrowid}
+    u = c.reg.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+    if u:  # already has a login (maybe from another book): just give access to this one
+        if c.reg.execute("SELECT 1 FROM memberships WHERE user_id=? AND book_id=?", (u["id"], c.book["id"])).fetchone():
+            raise ApiError(409, "That person is already in this book")
+        uid = u["id"]
+    else:
+        pw = str(need(b, "password", "Password"))
+        if len(pw) < 8:
+            raise ApiError(400, "Password must be at least 8 characters")
+        uid = c.reg.execute("INSERT INTO users(email,name,pw_hash,created_at) VALUES(?,?,?,?)", (email, name, hash_pw(pw), now())).lastrowid
+    c.reg.execute("INSERT INTO memberships(user_id,book_id,role) VALUES(?,?,?)", (uid, c.book["id"], role))
+    audit(c.db, c.user, "user_create", "user", uid, f"{email} ({role})" + (" — existing login added to this book" if u else ""))
+    return {"id": uid, "existing": bool(u)}
 
 
 @route("PUT", "/api/users/:id", "admin")
 def r_user_upd(c):
     uid = int(c.p["id"])
-    u = c.db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-    if not u:
-        raise ApiError(404, "User not found")
-    role = c.body.get("role", u["role"])
-    active = 1 if c.body.get("active", bool(u["active"])) else 0
+    m = c.reg.execute("SELECT m.*, u.email FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.user_id=? AND m.book_id=?", (uid, c.book["id"])).fetchone()
+    if not m:
+        raise ApiError(404, "That person is not in this book")
+    role = c.body.get("role", m["role"])
+    active = 1 if c.body.get("active", bool(m["active"])) else 0
     if role not in ("admin", "accountant", "viewer"):
         raise ApiError(400, "Invalid role")
     if uid == c.uid and (role != "admin" or not active):
         raise ApiError(400, "You cannot remove your own admin access")
-    name = text(c.body, "name", 100) or u["name"]
-    c.db.execute("UPDATE users SET name=?, role=?, active=? WHERE id=?", (name, role, active, uid))
+    c.reg.execute("UPDATE memberships SET role=?, active=? WHERE user_id=? AND book_id=?", (role, active, uid, c.book["id"]))
     if c.body.get("password"):
         if len(str(c.body["password"])) < 8:
             raise ApiError(400, "Password must be at least 8 characters")
-        c.db.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_pw(str(c.body["password"])), uid))
-    if not active:
-        c.db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-    audit(c.db, c.user, "user_update", "user", uid, f"{u['email']} role={role} active={active}")
+        mine = {b["id"] for b in user_books(c.reg, c.uid) if b["role"] == "admin"}
+        theirs = {r[0] for r in c.reg.execute("SELECT book_id FROM memberships WHERE user_id=? AND active=1", (uid,)).fetchall()}
+        if not theirs <= mine:
+            raise ApiError(403, "This person also uses books you do not administer, so only they can change their password.")
+        c.reg.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_pw(str(c.body["password"])), uid))
+    audit(c.db, c.user, "user_update", "user", uid, f"{m['email']} role={role} active={active}")
     return {"ok": True}
 
 
@@ -885,7 +1125,7 @@ def r_company(c):
 @route("PUT", "/api/company", "admin")
 def r_company_upd(c):
     b = c.body
-    name = need(b, "name", "Company name")
+    name = need(b, "name", "Name")
     fy = int(b.get("fiscal_year_start") or 1)
     if not 1 <= fy <= 12:
         raise ApiError(400, "Fiscal year start must be 1-12")
@@ -898,6 +1138,7 @@ def r_company_upd(c):
          text(b, "zip", 10), text(b, "phone", 30), text(b, "email", 120), text(b, "website", 120), fy, rate,
          int(b.get("default_terms") or 30), text(b, "invoice_prefix", 10) or "INV-", text(b, "bill_prefix", 10) or "BILL-", lock,
          text(b, "invoice_footer", 500)))
+    c.reg.execute("UPDATE books SET name=? WHERE id=?", (name, c.book["id"]))
     audit(c.db, c.user, "company_update", "company", 1)
     return company_out(c.db)
 
@@ -1328,7 +1569,7 @@ def r_journal_rev(c):
     e = c.db.execute("SELECT * FROM journal_entries WHERE id=?", (c.p["id"],)).fetchone()
     if not e:
         raise ApiError(404, "Entry not found")
-    if e["source"] not in ("manual", "tax_payment", "close"):
+    if e["source"] not in ("manual", "tax_payment", "close", "income", "transfer"):
         raise ApiError(409, "Only manual entries can be reversed here. Void the invoice, bill, payment or expense instead.")
     rid = reverse_entry(c.db, e["id"], f"Reversal of #{e['id']}: {e['memo']}", "void", e["id"], c.uid)
     audit(c.db, c.user, "journal_reverse", "journal", e["id"])
@@ -1798,7 +2039,7 @@ def r_bank_sample(c):
     w = csv.writer(out)
     w.writerow(["Date", "Description", "Amount"])
     for l in ledger_lines(c.db, a["id"]):
-        if l["date"] >= since and l["amt"]:
+        if l["date"] >= since and l["amt"] and l["bank_line_id"] is None:
             d = date.fromisoformat(l["date"]) + timedelta(days=l["id"] % 3)
             w.writerow([d.strftime("%m/%d/%Y"), (l["memo"] or "")[:60], f"{D(l['amt']):.2f}"])
     t = date.today() - timedelta(days=4)
@@ -2889,6 +3130,369 @@ def r_year_close(c):
     return {"id": jid, "net_income": D(net)}
 
 
+# ---- cash sales, cash drawer, deposits, drawer counts
+
+SALE_METHODS = ("cash", "card", "check", "other")
+
+
+def cash_account(db):
+    return ensure_account(db, "1050", "Cash on Hand", "asset", "cash")
+
+
+def undeposited_account(db):
+    return ensure_account(db, "1060", "Undeposited Funds", "asset", "undeposited")
+
+
+def natural_balance(db, acc_id, through=None):
+    r = db.execute("SELECT COALESCE(SUM(l.debit-l.credit),0) FROM journal_lines l JOIN journal_entries e ON e.id=l.entry_id WHERE l.account_id=? AND (? IS NULL OR e.date<=?)", (acc_id, through, through)).fetchone()
+    return r[0]
+
+
+def method_bucket(m):
+    m = (m or "").strip().lower()
+    return "cash" if m == "cash" else "card" if m == "card" else "check" if m == "check" else "transfer" if m in ("ach", "wire", "bank transfer", "zelle") else "other"
+
+
+def create_cash_sale(db, body, uid):
+    d = pdate(need(body, "date", "Date"))
+    net = to_cents(need(body, "amount", "Sales amount"), "Sales amount")
+    if net <= 0:
+        raise ApiError(400, "Amount must be greater than zero")
+    method = body.get("method") or "cash"
+    if method not in SALE_METHODS:
+        raise ApiError(400, "Choose how the customer paid")
+    rate = dec(body.get("tax_rate") or 0, "Tax rate")
+    if rate < 0 or rate > 30:
+        raise ApiError(400, "Tax rate must be between 0 and 30 percent")
+    tax = int((Decimal(net) * rate / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    inc = get_account(db, body.get("account_id") or default_revenue_account(db), ("revenue",), "Income account")
+    memo = text(body, "memo", 200)
+    cur = db.execute("INSERT INTO daily_sales(date,amount,tax_rate,tax,total,method,account_id,memo,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (d, net, float(rate), tax, net + tax, method, inc["id"], memo, uid, now()))
+    sid = cur.lastrowid
+    asset = cash_account(db) if method == "cash" else undeposited_account(db)
+    lines = [(asset, net + tax, 0), (inc["id"], 0, net)]
+    if tax:
+        lines.append((sys_account(db, "salestax"), 0, tax))
+    jid = post_entry(db, d, f"{method.title()} sale — {memo or 'daily sales'}", lines, "cash_sale", sid, uid)
+    db.execute("UPDATE daily_sales SET journal_id=? WHERE id=?", (jid, sid))
+    return sid
+
+
+@route("GET", "/api/cash/sales")
+def r_cash_sales(c):
+    t = date.today()
+    start, end = pdate(c.qs("start") or t.replace(day=1).isoformat(), "Start date"), pdate(c.qs("end") or t.isoformat(), "End date")
+    sql = ("SELECT s.*, a.name AS account_name, u.name AS entered_by FROM daily_sales s JOIN accounts a ON a.id=s.account_id LEFT JOIN users u ON u.id=s.created_by "
+           "WHERE s.date BETWEEN ? AND ?")
+    args = [start, end]
+    if c.qs("method") in SALE_METHODS:
+        sql += " AND s.method=?"
+        args.append(c.qs("method"))
+    out = rows(c.db.execute(sql + " ORDER BY s.date DESC, s.id DESC LIMIT 1000", args))
+    tot = {m: 0 for m in SALE_METHODS}
+    taxsum = 0
+    for s in out:
+        if not s["voided"]:
+            tot[s["method"]] += s["total"]
+            taxsum += s["tax"]
+        for k in ("amount", "tax", "total"):
+            s[k] = D(s[k])
+    return {"sales": out, "totals": {k: D(v) for k, v in tot.items()}, "total": D(sum(tot.values())), "tax": D(taxsum), "start": start, "end": end}
+
+
+@route("POST", "/api/cash/sales", "write")
+def r_cash_sale_new(c):
+    sid = create_cash_sale(c.db, c.body, c.uid)
+    audit(c.db, c.user, "cash_sale", "daily_sale", sid, f"{c.body.get('method') or 'cash'} ${c.body.get('amount')}")
+    return {"id": sid}
+
+
+@route("POST", "/api/cash/sales/:id/void", "write")
+def r_cash_sale_void(c):
+    s = c.db.execute("SELECT * FROM daily_sales WHERE id=?", (c.p["id"],)).fetchone()
+    if not s:
+        raise ApiError(404, "Sale not found")
+    if s["voided"]:
+        raise ApiError(409, "Sale is already void")
+    reverse_entry(c.db, s["journal_id"], "Void sale", "void", s["id"], c.uid)
+    c.db.execute("UPDATE daily_sales SET voided=1 WHERE id=?", (s["id"],))
+    audit(c.db, c.user, "cash_sale_void", "daily_sale", s["id"], f"${D(s['total']):,.2f} {s['method']} on {s['date']}")
+    return {"ok": True}
+
+
+@route("POST", "/api/cash/deposits", "write")
+def r_cash_deposit(c):
+    d = pdate(need(c.body, "date", "Deposit date"))
+    amt = to_cents(need(c.body, "amount", "Amount"))
+    fee = to_cents(c.body.get("fee") or 0, "Fee")
+    src = c.body.get("source")
+    if src not in ("cash", "undeposited") or amt <= 0 or fee >= amt:
+        raise ApiError(400, "Choose where the money comes from and enter an amount larger than the fee")
+    bank = get_account(c.db, c.body.get("account_id"), ("bank",), "Deposit to")
+    sa = cash_account(c.db) if src == "cash" else undeposited_account(c.db)
+    have = natural_balance(c.db, sa)
+    if amt > have:
+        raise ApiError(409, f"Only ${D(max(have, 0)):,.2f} is recorded in {'the cash drawer' if src == 'cash' else 'undeposited funds'}. Record the missing sales or payments first, then deposit.")
+    fee_acc = code_account(c.db, "6010", "Bank & Merchant Fees", "expense", "opex")
+    lines = [(bank["id"], amt - fee, 0), (sa, 0, amt)] + ([(fee_acc, fee, 0)] if fee else [])
+    cur = c.db.execute("INSERT INTO deposits(date,source,amount,fee,bank_account_id,memo,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)", (d, src, amt, fee, bank["id"], text(c.body, "memo", 200), c.uid, now()))
+    jid = post_entry(c.db, d, f"Deposit of {'cash' if src == 'cash' else 'card/check receipts'} to {bank['name']}" + (f" — {text(c.body, 'memo', 60)}" if c.body.get("memo") else ""), lines, "deposit", cur.lastrowid, c.uid)
+    c.db.execute("UPDATE deposits SET journal_id=? WHERE id=?", (jid, cur.lastrowid))
+    audit(c.db, c.user, "cash_deposit", "deposit", cur.lastrowid, f"${D(amt):,.2f} from {src}")
+    return {"id": cur.lastrowid}
+
+
+@route("POST", "/api/cash/deposits/:id/void", "write")
+def r_cash_deposit_void(c):
+    d = c.db.execute("SELECT * FROM deposits WHERE id=?", (c.p["id"],)).fetchone()
+    if not d:
+        raise ApiError(404, "Deposit not found")
+    if d["voided"]:
+        raise ApiError(409, "Deposit is already void")
+    reverse_entry(c.db, d["journal_id"], "Void deposit", "void", d["id"], c.uid)
+    c.db.execute("UPDATE deposits SET voided=1 WHERE id=?", (d["id"],))
+    audit(c.db, c.user, "cash_deposit_void", "deposit", d["id"], f"${D(d['amount']):,.2f} on {d['date']}")
+    return {"ok": True}
+
+
+@route("POST", "/api/cash/counts", "write")
+def r_cash_count(c):
+    d = pdate(need(c.body, "date", "Count date"))
+    counted = to_cents(need(c.body, "counted", "Counted amount"), "Counted amount")
+    cash = cash_account(c.db)
+    expected = natural_balance(c.db, cash, d)
+    diff = counted - expected
+    jid = None
+    if c.body.get("adjust") and diff:
+        over = code_account(c.db, "6160", "Cash Over/Short", "expense", "opex")
+        lines = [(over, -diff, 0), (cash, 0, -diff)] if diff < 0 else [(cash, diff, 0), (over, 0, diff)]
+        jid = post_entry(c.db, d, f"Cash count adjustment ({'short' if diff < 0 else 'over'} ${D(abs(diff)):,.2f})", lines, "cash_count", None, c.uid)
+    cur = c.db.execute("INSERT INTO drawer_counts(date,expected,counted,difference,adjusted,note,journal_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                       (d, expected, counted, diff, 1 if jid else 0, text(c.body, "note", 200), jid, c.uid, now()))
+    audit(c.db, c.user, "cash_count", "drawer_count", cur.lastrowid, f"expected ${D(expected):,.2f}, counted ${D(counted):,.2f}")
+    return {"id": cur.lastrowid, "expected": D(expected), "difference": D(diff), "adjusted": bool(jid)}
+
+
+@route("GET", "/api/cash/summary")
+def r_cash_summary(c):
+    db, t = c.db, date.today()
+    cash = db.execute("SELECT id FROM accounts WHERE subtype='cash' ORDER BY code LIMIT 1").fetchone()
+    und = db.execute("SELECT id FROM accounts WHERE subtype='undeposited' ORDER BY code LIMIT 1").fetchone()
+    drawer = natural_balance(db, cash["id"]) if cash else 0
+    undep = natural_balance(db, und["id"]) if und else 0
+    deps, alerts = [], []
+    for r in db.execute("SELECT d.*, a.name AS bank_name, u.name AS entered_by FROM deposits d JOIN accounts a ON a.id=d.bank_account_id LEFT JOIN users u ON u.id=d.created_by ORDER BY d.date DESC, d.id DESC LIMIT 60").fetchall():
+        age = (t - date.fromisoformat(r["date"])).days
+        if r["voided"]:
+            st = "voided"
+        else:
+            ln = db.execute("SELECT l.id FROM journal_lines l WHERE l.entry_id=? AND l.account_id=?", (r["journal_id"], r["bank_account_id"])).fetchone()
+            seen = bool(ln and db.execute("SELECT 1 FROM bank_lines WHERE matched_line_id=?", (ln["id"],)).fetchone())
+            st = "confirmed" if seen else ("missing" if age > 5 else "waiting")
+        deps.append({"id": r["id"], "date": r["date"], "source": r["source"], "amount": D(r["amount"]), "fee": D(r["fee"]), "bank_name": r["bank_name"], "memo": r["memo"], "entered_by": r["entered_by"], "status": st, "age": age})
+    counts = rows(db.execute("SELECT k.*, u.name AS counted_by FROM drawer_counts k LEFT JOIN users u ON u.id=k.created_by ORDER BY k.date DESC, k.id DESC LIMIT 30"))
+    for k in counts:
+        for f in ("expected", "counted", "difference"):
+            k[f] = D(k[f])
+    since = (t - timedelta(days=30)).isoformat()
+    v = db.execute("SELECT COUNT(*), COALESCE(SUM(total),0) FROM daily_sales WHERE voided=1 AND date>=?", (since,)).fetchone()
+    if v[0]:
+        alerts.append(f"{v[0]} cash/card sale(s) worth ${D(v[1]):,.2f} were voided in the last 30 days. Check that each had a reason.")
+    miss = [d for d in deps if d["status"] == "missing"]
+    if miss:
+        alerts.append(f"{len(miss)} deposit(s) totaling ${sum(d['amount'] for d in miss):,.2f} are older than 5 days and not matched to a bank statement line. Import your bank statement (Banking) or check the deposit slips.")
+    short = [k for k in counts if k["difference"] < 0 and k["date"] >= (t - timedelta(days=60)).isoformat()]
+    if short:
+        alerts.append(f"The drawer was short in {len(short)} count(s) in the last 60 days (total ${abs(sum(k['difference'] for k in short)):,.2f}).")
+    old = db.execute("SELECT MIN(e.date) FROM journal_lines l JOIN journal_entries e ON e.id=l.entry_id WHERE l.account_id=? AND l.debit>0 AND e.reversed_by IS NULL AND e.source<>'void'", (cash["id"],)).fetchone()[0] if cash else None
+    if drawer > 0 and counts and (t - date.fromisoformat(counts[0]["date"])).days > 14:
+        alerts.append("The drawer has not been counted in over 2 weeks.")
+    elif drawer > 0 and not counts and old:
+        alerts.append("The drawer has never been counted. Count it to confirm the recorded balance matches the cash on hand.")
+    return {"drawer": D(drawer), "undeposited": D(undep), "deposits": deps, "counts": counts, "alerts": alerts,
+            "last_count": counts[0] if counts else None, "has_accounts": bool(cash)}
+
+
+@route("GET", "/api/reports/receipts")
+def rep_receipts(c):
+    start, end = period(c)
+    buckets = ("cash", "card", "check", "transfer", "other")
+    months = {}
+
+    def add(mo, m, amt):
+        row = months.setdefault(mo, {b: 0 for b in buckets})
+        row[method_bucket(m)] += amt
+    for r in c.db.execute("SELECT substr(date,1,7) mo, method, SUM(amount) a FROM payments WHERE kind='invoice' AND voided=0 AND COALESCE(method,'')<>'Credit memo' AND date BETWEEN ? AND ? GROUP BY mo, method", (start, end)).fetchall():
+        add(r["mo"], r["method"], r["a"])
+    for r in c.db.execute("SELECT substr(date,1,7) mo, method, SUM(total) a FROM daily_sales WHERE voided=0 AND date BETWEEN ? AND ? GROUP BY mo, method", (start, end)).fetchall():
+        add(r["mo"], r["method"], r["a"])
+    out, tot = [], {b: 0 for b in buckets}
+    for mo in sorted(months):
+        r = months[mo]
+        out.append(dict({"label": mo}, **{b: D(r[b]) for b in buckets}, total=D(sum(r.values())), _k="item"))
+        for b in buckets:
+            tot[b] += r[b]
+    out.append(dict({"label": "Total"}, **{b: D(tot[b]) for b in buckets}, total=D(sum(tot.values())), _k="grand"))
+    if sum(tot.values()):
+        out.append(dict({"label": "Share of money received"}, **{b: f"{tot[b] * 100 / sum(tot.values()):.0f}%" for b in buckets}, total="100%", _k="item"))
+    cols = [{"key": "label", "label": "Month"}] + [{"key": b, "label": l, "type": "money"} for b, l in zip(buckets, ["Cash", "Card", "Check", "Bank transfer", "Other"])] + [{"key": "total", "label": "Total", "type": "money"}]
+    for cc in cols:
+        if cc["key"] in buckets or cc["key"] == "total":
+            pass
+    return {"title": "Money Received by Method", "subtitle": f"{start} to {end} · customer payments and daily sales, including sales tax collected", "columns": cols, "rows": out}
+
+
+@route("GET", "/api/reports/cash-control")
+def rep_cash_control(c):
+    start, end = period(c)
+    cash = c.db.execute("SELECT id FROM accounts WHERE subtype='cash' ORDER BY code LIMIT 1").fetchone()
+    if not cash:
+        return {"title": "Cash Drawer Control", "subtitle": "No cash account yet", "columns": [{"key": "label", "label": "Month"}], "rows": []}
+    opening = natural_balance(c.db, cash["id"], (date.fromisoformat(start) - timedelta(days=1)).isoformat())
+    months = {}
+    keymap = {"cash_sale": "sales", "invoice_payment": "payments", "expense": "paid", "bill_payment": "paid", "deposit": "deposits", "cash_count": "short"}
+    for r in c.db.execute("SELECT substr(e.date,1,7) mo, e.source, SUM(l.debit-l.credit) n FROM journal_lines l JOIN journal_entries e ON e.id=l.entry_id WHERE l.account_id=? AND e.date BETWEEN ? AND ? GROUP BY mo, e.source", (cash["id"], start, end)).fetchall():
+        row = months.setdefault(r["mo"], {k: 0 for k in ("sales", "payments", "paid", "deposits", "short", "other")})
+        row[keymap.get(r["source"], "other")] += r["n"]
+    out, tot = [], {k: 0 for k in ("sales", "payments", "paid", "deposits", "short", "other")}
+    for mo in sorted(months):
+        r = months[mo]
+        out.append(dict({"label": mo}, **{k: D(v) for k, v in r.items()}, net=D(sum(r.values())), _k="item"))
+        for k, v in r.items():
+            tot[k] += v
+    out.append(dict({"label": "Total for period"}, **{k: D(v) for k, v in tot.items()}, net=D(sum(tot.values())), _k="total"))
+    out.insert(0, {"label": "Opening drawer balance", "net": D(opening), "_k": "total"})
+    out.append({"label": "Closing drawer balance (expected cash on hand)", "net": D(opening + sum(tot.values())), "_k": "grand"})
+    cols = [{"key": "label", "label": "Month"}] + [{"key": k, "label": l, "type": "money"} for k, l in [("sales", "Cash sales"), ("payments", "Invoice payments in cash"), ("paid", "Paid out"), ("deposits", "Deposited to bank"), ("short", "Over / short"), ("other", "Voids & other"), ("net", "Net change")]]
+    return {"title": "Cash Drawer Control", "subtitle": f"{start} to {end} · every dollar in and out of the cash drawer; deposits are negative because they leave the drawer", "columns": cols, "rows": out}
+
+
+# ---- owner view: one-screen picture for the business owner
+
+LABOR_WORDS = ("salar", "wage", "payroll")
+
+
+def money_received(db, start, end):
+    """Customer money in, by how it was paid (cents): invoice payments plus daily cash/card sales."""
+    out = {"cash": 0, "card": 0, "check": 0, "transfer": 0, "other": 0}
+    for r in db.execute("SELECT method, SUM(amount) a FROM payments WHERE kind='invoice' AND voided=0 AND COALESCE(method,'')<>'Credit memo' AND date BETWEEN ? AND ? GROUP BY method", (start, end)).fetchall():
+        out[method_bucket(r["method"])] += r["a"]
+    for r in db.execute("SELECT method, SUM(total) a FROM daily_sales WHERE voided=0 AND date BETWEEN ? AND ? GROUP BY method", (start, end)).fetchall():
+        out[method_bucket(r["method"])] += r["a"]
+    return out
+
+
+def owner_stats(db, start, end):
+    bal = account_balances(db, start.isoformat(), end.isoformat(), True)
+    rev = sum(b["balance"] for b in bal if b["type"] == "revenue")
+    exp = sum(b["balance"] for b in bal if b["type"] == "expense")
+    labor = sum(b["balance"] for b in bal if b["type"] == "expense" and any(w in b["name"].lower() for w in LABOR_WORDS))
+    rec = money_received(db, start.isoformat(), end.isoformat())
+    return {"revenue": rev, "spending": exp, "labor": labor, "profit": rev - exp, "received": sum(rec.values()), "methods": rec}
+
+
+def clamp_day(y, m, day):
+    return date(y, m, min(day, calendar.monthrange(y, m)[1]))
+
+
+@route("GET", "/api/owner")
+def r_owner(c):
+    db, t = c.db, date.today()
+    ym = c.qs("month") or t.strftime("%Y-%m")
+    try:
+        y, m = int(ym[:4]), int(ym[5:7])
+        first = date(y, m, 1)
+    except (ValueError, IndexError):
+        raise ApiError(400, "Month must look like 2026-11")
+    last = date(y, m, calendar.monthrange(y, m)[1])
+    partial = first <= t <= last
+    cut = t.day if partial else last.day
+    end = min(last, t) if partial else last
+    py, pm = (y, m - 1) if m > 1 else (y - 1, 12)
+    cur, prev, ly = owner_stats(db, first, end), owner_stats(db, date(py, pm, 1), clamp_day(py, pm, cut)), owner_stats(db, date(y - 1, m, 1), clamp_day(y - 1, m, cut))
+    d_ = lambda x: D(x)  # noqa: E731
+    metrics = []
+    for key, label, good_up in (("received", "Money received", True), ("revenue", "Sales (income earned)", True), ("spending", "Spending", False), ("labor", "Wages and payroll", False), ("profit", "Profit", True)):
+        metrics.append({"key": key, "label": label, "good_up": good_up, "cur": d_(cur[key]), "prev": d_(prev[key]), "ly": d_(ly[key])})
+    # cash position
+    bals = account_balances(db)
+    bank = sum(b["balance"] for b in bals if b["subtype"] == "bank" and b["active"])
+    drawer = sum(b["balance"] for b in bals if b["subtype"] == "cash")
+    undep = sum(b["balance"] for b in bals if b["subtype"] == "undeposited")
+    # who owes whom
+    today_str = t.isoformat()
+    owed = rows(db.execute("SELECT c.id, c.name, SUM(i.total-i.paid) bal, SUM(CASE WHEN i.due_date<? THEN i.total-i.paid ELSE 0 END) od, MIN(CASE WHEN i.due_date<? THEN i.due_date END) oldest "
+                           "FROM invoices i JOIN contacts c ON c.id=i.customer_id WHERE i.voided=0 AND i.total>i.paid GROUP BY c.id ORDER BY od DESC, bal DESC LIMIT 6", (today_str, today_str)))
+    for r in owed:
+        r["bal"], r["od"] = D(r["bal"]), D(r["od"])
+        r["days"] = (t - date.fromisoformat(r["oldest"])).days if r["oldest"] else 0
+    owe = rows(db.execute("SELECT c.id, c.name, SUM(b.total-b.paid) bal, SUM(CASE WHEN b.due_date<? THEN b.total-b.paid ELSE 0 END) od, MIN(b.due_date) next_due "
+                          "FROM bills b JOIN contacts c ON c.id=b.vendor_id WHERE b.voided=0 AND b.total>b.paid GROUP BY c.id ORDER BY od DESC, next_due LIMIT 6", (today_str,)))
+    for r in owe:
+        r["bal"], r["od"] = D(r["bal"]), D(r["od"])
+    ar = db.execute("SELECT COALESCE(SUM(total-paid),0), COALESCE(SUM(CASE WHEN due_date<? THEN total-paid ELSE 0 END),0), COUNT(CASE WHEN due_date<? AND total>paid THEN 1 END) FROM invoices WHERE voided=0", (today_str, today_str)).fetchone()
+    ap = db.execute("SELECT COALESCE(SUM(total-paid),0), COALESCE(SUM(CASE WHEN due_date<? THEN total-paid ELSE 0 END),0) FROM bills WHERE voided=0", (today_str,)).fetchone()
+    # things to watch
+    watch = []
+
+    def add(level, text, link=None):
+        watch.append({"level": level, "text": text, "link": link})
+    if ar[1]:
+        oldest = max((x["days"] for x in owed), default=0)
+        add("warn", f"{ar[2]} overdue invoice(s) totaling ${D(ar[1]):,.2f}; the oldest is {oldest} days late.", "#/invoices?status=overdue")
+    if bank < 0:
+        add("warn", f"The bank balance in the books is negative (${D(bank):,.2f}). Check for missing deposits or payments entered twice.", "#/banking")
+    since = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    vo = db.execute("SELECT COALESCE(user_name,'system') who, COUNT(*) n FROM audit_log WHERE ts>=? AND (action LIKE '%void%' OR action IN ('journal_reverse','reconcile_undo')) GROUP BY who ORDER BY n DESC", (since,)).fetchall()
+    if vo:
+        add("warn", f"{sum(v['n'] for v in vo)} void(s) or reversal(s) in the last 30 days ({', '.join(f'{v[chr(119)+chr(104)+chr(111)]} {v[chr(110)]}' for v in vo[:4])}).", "#/settings?tab=audit")
+    ed = db.execute("SELECT COUNT(*) FROM audit_log WHERE ts>=? AND action IN ('invoice_update','bill_update')", (since,)).fetchone()[0]
+    if ed:
+        add("info", f"{ed} invoice/bill edit(s) in the last 30 days.", "#/settings?tab=audit")
+    avg = db.execute("SELECT COALESCE(AVG(amount),0) FROM expenses WHERE voided=0 AND date>=?", ((t - timedelta(days=90)).isoformat(),)).fetchone()[0]
+    thr = max(50000, int(avg * 4))
+    big = db.execute("SELECT e.date, e.amount, COALESCE(v.name, e.payee, '') who, a.name cat FROM expenses e JOIN accounts a ON a.id=e.account_id LEFT JOIN contacts v ON v.id=e.vendor_id WHERE e.voided=0 AND e.date BETWEEN ? AND ? AND e.amount>=? ORDER BY e.amount DESC LIMIT 3",
+                     (first.isoformat(), end.isoformat(), thr)).fetchall()
+    for b in big:
+        add("warn", f"Large expense: ${D(b['amount']):,.2f} to {b['who'] or 'unknown'} ({b['cat']}) on {b['date']}.", "#/expenses")
+    cs = r_cash_summary(c)
+    for a in cs["alerts"]:
+        add("warn", a, "#/cash?tab=drawer")
+    un = db.execute("SELECT COUNT(*) FROM bank_lines WHERE status='unmatched'").fetchone()[0]
+    if un:
+        add("info", f"{un} bank transaction(s) have not been matched to your books yet.", "#/banking")
+    low = db.execute("SELECT name, qty FROM items WHERE kind='inventory' AND active=1 AND reorder_point IS NOT NULL AND qty<=reorder_point ORDER BY qty LIMIT 4").fetchall()
+    if low:
+        add("info", "Low stock: " + ", ".join(f"{r['name']} ({fmtq(r['qty'])} left)" for r in low) + ".", "#/products")
+    soon = db.execute("SELECT COUNT(*), COALESCE(SUM(total-paid),0) FROM bills WHERE voided=0 AND total>paid AND due_date BETWEEN ? AND ?", (today_str, (t + timedelta(days=7)).isoformat())).fetchone()
+    if soon[0]:
+        add("info", f"{soon[0]} bill(s) totaling ${D(soon[1]):,.2f} are due in the next 7 days.", "#/bills?status=unpaid")
+    miss = db.execute("SELECT COUNT(*) FROM contacts WHERE kind='vendor' AND is_1099=1 AND active=1 AND COALESCE(tax_id,'')=''").fetchone()[0]
+    if miss:
+        add("info", f"{miss} 1099 vendor(s) have no tax ID on file.", "#/vendors")
+    tax_owed = balance_of(db, "salestax")
+    if tax_owed > 0:
+        add("info", f"You are holding ${D(tax_owed):,.2f} of sales tax that belongs to the state.", "#/reports/sales-tax")
+    # six-month trend
+    series = []
+    for i in range(5, -1, -1):
+        yy, mm = y, m - i
+        while mm < 1:
+            yy, mm = yy - 1, mm + 12
+        ms, me = date(yy, mm, 1), date(yy, mm, calendar.monthrange(yy, mm)[1])
+        st = owner_stats(db, ms, min(me, t) if ms <= t else ms)
+        series.append({"month": ms.strftime("%Y-%m"), "revenue": D(st["revenue"]), "expense": D(st["spending"])})
+    activity = rows(db.execute("SELECT ts, user_name, action, entity, detail FROM audit_log WHERE action NOT IN ('login','backup') ORDER BY id DESC LIMIT 12"))
+    return {
+        "month": ym, "label": first.strftime("%B %Y"), "partial": partial, "through": end.isoformat(), "cut": cut,
+        "tiles": {k: D(cur[k]) for k in ("received", "revenue", "spending", "labor", "profit")}, "methods": {k: D(v) for k, v in cur["methods"].items()},
+        "metrics": metrics, "cash": {"bank": D(bank), "drawer": D(drawer), "undeposited": D(undep), "total": D(bank + drawer)},
+        "owed": owed, "owe": owe, "ar_total": D(ar[0]), "ar_overdue": D(ar[1]), "ap_total": D(ap[0]), "ap_overdue": D(ap[1]),
+        "watch": watch, "series": series, "activity": activity,
+    }
+
+
 # ---- dashboard
 
 @route("GET", "/api/dashboard")
@@ -2927,6 +3531,7 @@ def r_dashboard(c):
     due_inv = [dict(doc_out(r, today)) for r in db.execute("SELECT i.*, c.name AS customer_name FROM invoices i JOIN contacts c ON c.id=i.customer_id WHERE i.voided=0 AND i.total>i.paid AND i.due_date<=? ORDER BY i.due_date LIMIT 6", (soon,)).fetchall()]
     due_bil = [dict(doc_out(r, today)) for r in db.execute("SELECT b.*, c.name AS vendor_name FROM bills b JOIN contacts c ON c.id=b.vendor_id WHERE b.voided=0 AND b.total>b.paid AND b.due_date<=? ORDER BY b.due_date LIMIT 6", (soon,)).fetchall()]
     return {
+        "drawer": D(sum(x["balance"] for x in account_balances(db) if x["subtype"] == "cash")), "undeposited": D(sum(x["balance"] for x in account_balances(db) if x["subtype"] == "undeposited")),
         "cash": D(sum(x["balance"] for x in cash_accts)), "cash_accounts": [{"name": x["name"], "balance": D(x["balance"])} for x in cash_accts],
         "ar": D(inv[0]), "ar_overdue": D(inv[1]), "ar_count": inv[2], "ap": D(bil[0]), "ap_overdue": D(bil[1]), "ap_count": bil[2],
         "month": {"revenue": D(mrev), "expense": D(mexp), "net": D(mrev - mexp)}, "ytd": {"revenue": D(yrev), "expense": D(yexp), "net": D(yrev - yexp), "since": ytd},
@@ -2935,6 +3540,262 @@ def r_dashboard(c):
         "invoices_due": due_inv, "bills_due": due_bil, "sales_tax_payable": D(balance_of(db, "salestax")),
         "low_stock": [{"id": r["id"], "name": r["name"], "qty": r["qty"], "reorder_point": r["reorder_point"]} for r in db.execute("SELECT * FROM items WHERE kind='inventory' AND active=1 AND reorder_point IS NOT NULL AND qty<=reorder_point ORDER BY qty LIMIT 6").fetchall()],
     }
+
+
+# ---- family / household books: income, transfers, monthly picture, budget
+
+def create_income(db, body, uid):
+    d = pdate(need(body, "date", "Date"))
+    amt = to_cents(need(body, "amount", "Amount"))
+    if amt <= 0:
+        raise ApiError(400, "Amount must be greater than zero")
+    inc = get_account(db, body.get("account_id"), ("revenue",), "Income type")
+    dep = get_account(db, body.get("deposit_account_id"), ("bank", "cash"), "Deposited to")
+    payer, memo = text(body, "payer", 120), text(body, "memo", 200)
+    return post_entry(db, d, (payer or inc["name"]) + (f" — {memo}" if memo else ""), [(dep["id"], amt, 0), (inc["id"], 0, amt)], "income", None, uid)
+
+
+def create_transfer(db, body, uid):
+    d = pdate(need(body, "date", "Date"))
+    amt = to_cents(need(body, "amount", "Amount"))
+    if amt <= 0:
+        raise ApiError(400, "Amount must be greater than zero")
+    src = get_account(db, body.get("from_account_id"), ("asset", "liability"), "From")
+    dst = get_account(db, body.get("to_account_id"), ("asset", "liability"), "To")
+    if src["id"] == dst["id"]:
+        raise ApiError(400, "Choose two different accounts")
+    memo = text(body, "memo", 200)
+    return post_entry(db, d, f"Transfer: {src['name']} → {dst['name']}" + (f" — {memo}" if memo else ""), [(dst["id"], amt, 0), (src["id"], 0, amt)], "transfer", None, uid)
+
+
+def money_moves(db, source, start, end):
+    out = rows(db.execute(
+        "SELECT e.id, e.date, e.memo, e.reversed_by, u.name AS entered_by, (SELECT COALESCE(SUM(debit),0) FROM journal_lines WHERE entry_id=e.id) AS amount, "
+        "(SELECT a.name FROM journal_lines l JOIN accounts a ON a.id=l.account_id WHERE l.entry_id=e.id AND l.credit>0 LIMIT 1) AS credit_name, "
+        "(SELECT a.name FROM journal_lines l JOIN accounts a ON a.id=l.account_id WHERE l.entry_id=e.id AND l.debit>0 LIMIT 1) AS debit_name "
+        "FROM journal_entries e LEFT JOIN users u ON u.id=e.created_by WHERE e.source=? AND e.date BETWEEN ? AND ? ORDER BY e.date DESC, e.id DESC LIMIT 1000", (source, start, end)))
+    for r in out:
+        r["amount"] = D(r["amount"])
+    return out
+
+
+def range_args(c):
+    t = date.today()
+    return pdate(c.qs("start") or t.replace(day=1).isoformat(), "Start date"), pdate(c.qs("end") or t.isoformat(), "End date")
+
+
+@route("POST", "/api/income", "write")
+def r_income_new(c):
+    jid = create_income(c.db, c.body, c.uid)
+    audit(c.db, c.user, "income_create", "journal", jid, f"${c.body.get('amount')}")
+    return {"id": jid}
+
+
+@route("GET", "/api/income")
+def r_income(c):
+    start, end = range_args(c)
+    out = money_moves(c.db, "income", start, end)
+    for r in out:
+        r["source_name"], r["deposit_name"] = r.pop("credit_name"), r.pop("debit_name")
+    return {"entries": out, "total": round(sum(r["amount"] for r in out if not r["reversed_by"]), 2), "start": start, "end": end}
+
+
+@route("POST", "/api/transfers", "write")
+def r_transfer_new(c):
+    jid = create_transfer(c.db, c.body, c.uid)
+    audit(c.db, c.user, "transfer_create", "journal", jid, f"${c.body.get('amount')}")
+    return {"id": jid}
+
+
+@route("GET", "/api/transfers")
+def r_transfers(c):
+    start, end = range_args(c)
+    out = money_moves(c.db, "transfer", start, end)
+    for r in out:
+        r["from_name"], r["to_name"] = r.pop("credit_name"), r.pop("debit_name")
+    return {"entries": out, "start": start, "end": end}
+
+
+def month_bounds(c):
+    t = date.today()
+    ym = c.qs("month") or t.strftime("%Y-%m")
+    try:
+        y, m = int(ym[:4]), int(ym[5:7])
+        first = date(y, m, 1)
+    except (ValueError, IndexError):
+        raise ApiError(400, "Month must look like 2026-11")
+    last = date(y, m, calendar.monthrange(y, m)[1])
+    partial = first <= t <= last
+    return ym, y, m, first, last, partial, (min(last, t) if partial else last), (t.day if partial else last.day)
+
+
+def month_spend(db, s, e):
+    bal = account_balances(db, s.isoformat(), e.isoformat(), True)
+    inc = sum(b["balance"] for b in bal if b["type"] == "revenue")
+    exp = sum(b["balance"] for b in bal if b["type"] == "expense")
+    return inc, exp, bal
+
+
+def fy_year_of(db, y, m):
+    return y if m >= db.execute("SELECT fiscal_year_start FROM company WHERE id=1").fetchone()[0] else y - 1
+
+
+def budget_rows(db, y, m, bal):
+    amts = {r["account_id"]: r["amount"] for r in db.execute("SELECT account_id, amount FROM budgets WHERE fiscal_year=?", (fy_year_of(db, y, m),)).fetchall()}
+    out = []
+    for b in bal:
+        if b["type"] != "expense":
+            continue
+        monthly, spent = int(round(amts.get(b["id"], 0) / 12)), b["balance"]
+        if monthly or spent > 0:
+            out.append({"id": b["id"], "code": b["code"], "name": b["name"], "budget": D(monthly), "spent": D(spent), "remaining": D(monthly - spent), "pct": round(spent * 100 / monthly) if monthly else None})
+    return sorted(out, key=lambda r: -r["spent"])
+
+
+@route("GET", "/api/household/budget")
+def r_household_budget(c):
+    ym, y, m, first, last, partial, end, cut = month_bounds(c)
+    _, _, bal = month_spend(c.db, first, end)
+    cats = budget_rows(c.db, y, m, bal)
+    return {"month": ym, "label": first.strftime("%B %Y"), "partial": partial, "categories": cats,
+            "total_budget": round(sum(r["budget"] for r in cats), 2), "total_spent": round(sum(r["spent"] for r in cats), 2)}
+
+
+@route("GET", "/api/household/home")
+def r_household_home(c):
+    db, t = c.db, date.today()
+    ym, y, m, first, last, partial, end, cut = month_bounds(c)
+    py, pm = (y, m - 1) if m > 1 else (y - 1, 12)
+    pstart, pend = date(py, pm, 1), date(py, pm, min(cut, calendar.monthrange(py, pm)[1]))
+    inc, exp, bal = month_spend(db, first, end)
+    pinc, pexp, _ = month_spend(db, pstart, pend)
+    cats = sorted([{"id": b["id"], "name": b["name"], "amount": D(b["balance"])} for b in bal if b["type"] == "expense" and b["balance"] > 0], key=lambda r: -r["amount"])
+    budgets = [r for r in budget_rows(db, y, m, bal) if r["budget"]]
+    allbal = account_balances(db)
+    act = [b for b in allbal if b["active"]]
+    pick = lambda f: [{"id": b["id"], "name": b["name"], "balance": D(b["balance"])} for b in act if f(b)]  # noqa: E731
+    money = pick(lambda b: b["type"] == "asset" and b["subtype"] in ("bank", "cash"))
+    cards = pick(lambda b: b["subtype"] == "creditcard")
+    loans = pick(lambda b: b["type"] == "liability" and b["subtype"] not in ("creditcard",) and b["balance"] != 0)
+    things = pick(lambda b: b["type"] == "asset" and b["subtype"] not in ("bank", "cash") and b["balance"] != 0)
+    assets = sum(b["balance"] for b in act if b["type"] == "asset")
+    owe = sum(b["balance"] for b in act if b["type"] == "liability")
+    recent = rows(db.execute("SELECT e.id, e.date, e.memo, e.source, (SELECT COALESCE(SUM(debit),0) FROM journal_lines WHERE entry_id=e.id) AS amount FROM journal_entries e "
+                             "WHERE e.source IN ('expense','income','transfer') AND e.reversed_by IS NULL ORDER BY e.date DESC, e.id DESC LIMIT 12"))
+    for r in recent:
+        r["amount"] = D(r["amount"])
+    watch = []
+
+    def add(level, text_, link=None):
+        watch.append({"level": level, "text": text_, "link": link})
+    for r in budgets:
+        if r["pct"] is not None and r["spent"] > r["budget"]:
+            add("warn", f"{r['name']} is over budget: spent ${r['spent']:,.2f} of ${r['budget']:,.2f}.", "#/budget")
+        elif r["pct"] is not None and r["pct"] >= 100:
+            add("info", f"{r['name']} has used all of its ${r['budget']:,.2f} budget this month.", "#/budget")
+        elif r["pct"] is not None and r["pct"] >= 85 and partial:
+            add("info", f"{r['name']} is at {r['pct']}% of its monthly budget.", "#/budget")
+    for b in money:
+        if b["balance"] < 0:
+            add("warn", f"{b['name']} is below zero (${b['balance']:,.2f}) in your books. Check for a missing deposit or transfer.", "#/money")
+    if partial and t.day >= 10 and not inc:
+        add("info", "No income recorded yet this month.", "#/income")
+    hist = sorted(r[0] for r in db.execute("SELECT amount FROM expenses WHERE voided=0 AND date>=? AND date<?", ((t - timedelta(days=180)).isoformat(), (t - timedelta(days=30)).isoformat())).fetchall())
+    if len(hist) >= 5:
+        for r in db.execute("SELECT e.amount, e.date, COALESCE(e.payee, v.name, 'an expense') who FROM expenses e LEFT JOIN contacts v ON v.id=e.vendor_id WHERE e.voided=0 AND e.date>=? AND e.amount>=? ORDER BY e.amount DESC LIMIT 3",
+                            ((t - timedelta(days=30)).isoformat(), max(20000, hist[len(hist) // 2] * 3))).fetchall():
+            if db.execute("SELECT COUNT(*) FROM expenses WHERE voided=0 AND date>=? AND COALESCE(payee, '')=?", ((t - timedelta(days=180)).isoformat(), r["who"])).fetchone()[0] >= 3:
+                continue  # a payee that shows up regularly (rent, insurance) is not a surprise
+            add("warn", f"Big purchase: ${D(r['amount']):,.2f} at {r['who']} on {r['date']}.", "#/expenses")
+    un = db.execute("SELECT COUNT(*) FROM bank_lines WHERE status='unmatched'").fetchone()[0]
+    if un:
+        add("info", f"{un} bank transaction(s) not yet matched to your records.", "#/banking")
+    series = []
+    for i in range(5, -1, -1):
+        yy, mm = y, m - i
+        while mm < 1:
+            yy, mm = yy - 1, mm + 12
+        ms = date(yy, mm, 1)
+        si, se, _ = month_spend(db, ms, min(date(yy, mm, calendar.monthrange(yy, mm)[1]), t) if ms <= t else ms)
+        series.append({"month": ms.strftime("%Y-%m"), "revenue": D(si), "expense": D(se)})
+    return {"month": ym, "label": first.strftime("%B %Y"), "partial": partial, "through": end.isoformat(),
+            "income": D(inc), "spending": D(exp), "saved": D(inc - exp), "savings_rate": round((inc - exp) * 100 / inc) if inc else None,
+            "prev": {"income": D(pinc), "spending": D(pexp), "saved": D(pinc - pexp)}, "categories": cats[:10], "budget": budgets[:10],
+            "money": money, "cards": cards, "loans": loans, "things": things, "net_worth": D(assets - owe), "assets": D(assets), "owe": D(owe),
+            "recent": recent, "watch": watch, "series": series}
+
+
+@route("GET", "/api/reports/spending")
+def rep_spending(c):
+    start, end = period(c)
+    bal = [b for b in account_balances(c.db, start, end, True) if b["type"] == "expense" and b["balance"] > 0]
+    tot = sum(b["balance"] for b in bal)
+    out = [{"label": f"{b['name']}", "amount": D(b["balance"]), "pct": f"{b['balance'] * 100 / tot:.0f}%", "account_id": b["id"], "_k": "item"} for b in sorted(bal, key=lambda b: -b["balance"])]
+    out.append({"label": "Total spending", "amount": D(tot), "pct": "100%" if tot else "", "_k": "grand"})
+    return {"title": "Spending by Category", "subtitle": f"{start} to {end}", "columns": [{"key": "label", "label": "Category"}, {"key": "amount", "label": "Spent", "type": "money"}, {"key": "pct", "label": "Share"}], "rows": out}
+
+
+@route("GET", "/api/reports/income-expense")
+def rep_income_expense(c):
+    start, end = period(c)
+    months = {}
+    for r in c.db.execute("SELECT substr(e.date,1,7) mo, a.type, SUM(l.debit) d, SUM(l.credit) cr FROM journal_lines l JOIN journal_entries e ON e.id=l.entry_id JOIN accounts a ON a.id=l.account_id "
+                          "WHERE a.type IN ('revenue','expense') AND e.source<>'close' AND e.date BETWEEN ? AND ? GROUP BY mo, a.type", (start, end)).fetchall():
+        months.setdefault(r["mo"], {"revenue": 0, "expense": 0})[r["type"]] = (r["cr"] - r["d"]) if r["type"] == "revenue" else (r["d"] - r["cr"])
+    out, ti, te = [], 0, 0
+    for mo in sorted(months):
+        i, e = months[mo]["revenue"], months[mo]["expense"]
+        out.append({"label": mo, "income": D(i), "spending": D(e), "saved": D(i - e), "rate": f"{(i - e) * 100 / i:.0f}%" if i else "—", "_k": "item"})
+        ti += i
+        te += e
+    out.append({"label": "Total", "income": D(ti), "spending": D(te), "saved": D(ti - te), "rate": f"{(ti - te) * 100 / ti:.0f}%" if ti else "—", "_k": "grand"})
+    return {"title": "Income vs Spending", "subtitle": f"{start} to {end}", "columns": [{"key": "label", "label": "Month"}, {"key": "income", "label": "Income", "type": "money"}, {"key": "spending", "label": "Spending", "type": "money"},
+                                                                                       {"key": "saved", "label": "Saved", "type": "money"}, {"key": "rate", "label": "Savings rate"}], "rows": out}
+
+
+def seed_household_demo(db, uid):
+    import random
+    rnd = random.Random(7)
+    t = date.today()
+    acc = {r["code"]: r["id"] for r in db.execute("SELECT id, code FROM accounts")}
+    start = (t.replace(day=1) - timedelta(days=95)).replace(day=1)
+    opening = [(acc["1000"], 520000, 0), (acc["1010"], 1450000, 0), (acc["1050"], 18000, 0), (acc["1500"], 38000000, 0), (acc["1510"], 1850000, 0), (acc["1600"], 4600000, 0),
+               (acc["2100"], 0, 214000), (acc["2500"], 0, 29000000), (acc["2510"], 0, 920000)]
+    opening.append((acc["3000"], 0, sum(l[1] for l in opening) - sum(l[2] for l in opening)))
+    post_entry(db, start.isoformat(), "Opening balances", opening, "manual", None, uid)
+    d0, months = start, []
+    while d0 <= t:
+        months.append(d0)
+        d0 = (d0.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+    def on(d):
+        return min(d, t).isoformat()
+    for ms in months:
+        for day, amt in ((1, 3250.00), (15, 3250.00)):
+            if ms.replace(day=day) <= t:
+                create_income(db, {"date": on(ms.replace(day=day)), "amount": amt, "account_id": acc["4000"], "deposit_account_id": acc["1000"], "payer": "Employer payroll"}, uid)
+        if ms.replace(day=20) <= t:
+            create_income(db, {"date": on(ms.replace(day=20)), "amount": round(rnd.uniform(150, 600), 2), "account_id": acc["4100"], "deposit_account_id": acc["1000"], "payer": "Weekend tutoring"}, uid)
+        fixed = [(2, "Landlord", "6000", 2150), (5, "Electric & gas", "6010", rnd.randint(90, 160)), (6, "Internet", "6010", 69.99), (8, "Auto insurance", "6060", 142), (10, "Streaming bundle", "6130", 34.97)]
+        for day, who, code, amt in fixed:
+            if ms.replace(day=day) <= t:
+                create_expense(db, {"date": on(ms.replace(day=day)), "payee": who, "account_id": acc[code], "pay_account_id": acc["1000"], "amount": amt}, uid)
+        for k in range(rnd.randint(7, 10)):
+            d = ms + timedelta(days=rnd.randint(0, 27))
+            if d > t:
+                continue
+            kind = rnd.choice([("Grocery store", "6020", 38, 190), ("Grocery store", "6020", 38, 190), ("Restaurant", "6030", 22, 95), ("Gas station", "6040", 32, 62), ("Pharmacy", "6050", 12, 70),
+                               ("Online store", "6090", 20, 160), ("Cinema", "6080", 24, 60), ("Pet store", "6140", 18, 80), ("Salon", "6100", 30, 85)])
+            create_expense(db, {"date": d.isoformat(), "payee": kind[0], "account_id": acc[kind[1]], "pay_account_id": acc["2100"] if rnd.random() < 0.6 else acc["1000"], "amount": round(rnd.uniform(kind[2], kind[3]), 2)}, uid)
+        if ms.replace(day=3) <= t:
+            create_transfer(db, {"date": on(ms.replace(day=3)), "from_account_id": acc["1000"], "to_account_id": acc["1010"], "amount": 600, "memo": "Monthly savings"}, uid)
+        if ms.replace(day=21) <= t:
+            owed = max(0, db.execute("SELECT COALESCE(SUM(credit-debit),0) FROM journal_lines WHERE account_id=?", (acc["2100"],)).fetchone()[0])
+            if owed > 5000:
+                create_transfer(db, {"date": on(ms.replace(day=21)), "from_account_id": acc["1000"], "to_account_id": acc["2100"], "amount": D(owed - 5000), "memo": "Credit card payment"}, uid)
+    yr = fy_year_of(db, t.year, t.month)
+    for code, monthly in (("6000", 2150), ("6010", 260), ("6020", 650), ("6030", 220), ("6040", 220), ("6050", 120), ("6060", 150), ("6080", 100), ("6090", 200), ("6100", 80), ("6130", 40), ("6140", 80)):
+        db.execute("INSERT INTO budgets(account_id,fiscal_year,amount) VALUES(?,?,?)", (acc[code], yr, monthly * 12 * 100))
 
 
 # ---- admin utilities
@@ -2963,7 +3824,7 @@ def r_backup(c):
 def r_demo(c):
     if c.db.execute("SELECT COUNT(*) FROM journal_entries").fetchone()[0]:
         raise ApiError(409, "Sample data can only be loaded into a company with no transactions yet")
-    seed_demo(c.db, c.uid)
+    (seed_household_demo if company_out(c.db)["kind"] == "household" else seed_demo)(c.db, c.uid)
     audit(c.db, c.user, "demo_data")
     return {"ok": True}
 
@@ -3053,6 +3914,34 @@ def seed_demo(db, uid):
     eid = db.execute("INSERT INTO estimates(customer_id,issue_date,expiry_date,status,subtotal,tax,total,payload,created_by,created_at) VALUES(?,?,?,'sent',?,?,?,?,?,?)", (eb["cust"]["id"], t.isoformat(), ex, eb["subtotal"], eb["tax"], eb["total"], json.dumps(pl), uid, now())).lastrowid
     db.execute("UPDATE estimates SET number=? WHERE id=?", (f"EST-{1000 + eid}", eid))
     db.execute("INSERT INTO tax_rates(name,rate) VALUES('Massachusetts 6.25%', 6.25)")
+    # a month of counter sales, weekly deposits, and drawer counts, to show the cash controls
+    def ctx(body):
+        return Ctx(db, {"id": uid, "name": "Demo Admin"}, body, {}, {}, "")
+    cash_run = card_run = 0.0
+    for back in range(30, 0, -1):
+        d = t - timedelta(days=back)
+        if d.weekday() != 6:
+            a1, a2 = round(rnd.uniform(180, 620), 2), round(rnd.uniform(250, 900), 2)
+            create_cash_sale(db, {"date": d.isoformat(), "amount": a1, "tax_rate": 6.25, "method": "cash", "memo": "Counter sales", "account_id": acc["4000"]}, uid)
+            create_cash_sale(db, {"date": d.isoformat(), "amount": a2, "tax_rate": 6.25, "method": "card", "memo": "Card terminal", "account_id": acc["4000"]}, uid)
+            cash_run += round(a1 * 1.0625, 2)
+            card_run += round(a2 * 1.0625, 2)
+        if back in (23, 16, 9, 3):
+            dep_date = (t - timedelta(days=back)).isoformat()
+            r1 = r_cash_deposit(ctx({"date": dep_date, "amount": round(cash_run, 2), "source": "cash", "account_id": acc["1000"], "memo": f"Slip {1000 + back}"}))
+            fee = round(card_run * 0.029, 2)
+            r2 = r_cash_deposit(ctx({"date": dep_date, "amount": round(card_run, 2), "fee": fee, "source": "undeposited", "account_id": acc["1000"], "memo": "Card batch"}))
+            cash_run = card_run = 0.0
+            if back in (23, 9):  # these already appear on the imported bank statement
+                for dep_id in (r1["id"], r2["id"]):
+                    dp = db.execute("SELECT * FROM deposits WHERE id=?", (dep_id,)).fetchone()
+                    ll = db.execute("SELECT id FROM journal_lines WHERE entry_id=? AND account_id=?", (dp["journal_id"], dp["bank_account_id"])).fetchone()
+                    bid = db.execute("INSERT INTO bank_lines(account_id,date,description,amount,source,created_at) VALUES(?,?,?,?,'csv',?)",
+                                     (dp["bank_account_id"], (date.fromisoformat(dp["date"]) + timedelta(days=1)).isoformat(), "DEPOSIT", dp["amount"] - dp["fee"], now())).lastrowid
+                    mark_matched(db, bid, ll["id"], "auto")
+        if back == 10:
+            r_cash_count(ctx({"date": d.isoformat(), "counted": D(natural_balance(db, cash_account(db), d.isoformat())), "note": "Weekly count"}))
+    r_cash_count(ctx({"date": (t - timedelta(days=1)).isoformat(), "counted": D(natural_balance(db, cash_account(db))) - 7.5, "note": "End of day count", "adjust": False}))
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -3112,15 +4001,15 @@ class Handler(BaseHTTPRequestHandler):
             ctype += "; charset=utf-8"
         self._send(200, f.read_bytes(), ctype)
 
-    def current_user(self, db):
+    def current_user(self, reg):
         ck = SimpleCookie(self.headers.get("Cookie") or "")
         if COOKIE not in ck:
             return None
         th = hashlib.sha256(ck[COOKIE].value.encode()).hexdigest()
-        return db.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires>? AND u.active=1", (th, time.time())).fetchone()
+        return reg.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires>? AND u.active=1", (th, time.time())).fetchone()
 
     def api(self, u):
-        db = None
+        db = reg = None
         try:
             method = "GET" if self.command == "HEAD" else self.command
             body = {}
@@ -3153,21 +4042,35 @@ class Handler(BaseHTTPRequestHandler):
             if not match:
                 raise ApiError(405 if path_known else 404, "Not found")
             fn, role, params = match
-            db = connect()
-            user = self.current_user(db)
+            reg = reg_connect()
+            user = self.current_user(reg)
             if role != "public" and not user:
                 raise ApiError(401, "Please sign in")
+            book = None
+            if user and role != "session":
+                book = resolve_book(reg, user, self.headers.get("X-Book"))
+                if book:
+                    db = book_connect(book)
+                    ensure_book_user(db, user, book["role"])
+                    user = dict(user, role=book["role"])
+                elif role != "public":
+                    raise ApiError(403, "You do not have access to any book. Ask an admin to add you.")
             if role == "admin" and user["role"] != "admin":
                 raise ApiError(403, "Admin access required")
             if role == "write" and user["role"] == "viewer":
                 raise ApiError(403, "Your role is read-only")
-            ctx = Ctx(db, user, body, parse_qs(u.query), params, self.client_address[0])
+            ctx = Ctx(db, user, body, parse_qs(u.query), params, self.client_address[0], reg, book)
             try:
-                db.execute("BEGIN IMMEDIATE") if method != "GET" else None
+                if method != "GET" and db is not None:
+                    db.execute("BEGIN IMMEDIATE")
                 res = fn(ctx)
-                db.commit()
+                if db is not None:
+                    db.commit()
+                reg.commit()
             except Exception:
-                db.rollback()
+                if db is not None:
+                    db.rollback()
+                reg.rollback()
                 raise
             cookies = []
             flags = "; Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if SECURE_COOKIE else "")
@@ -3176,8 +4079,8 @@ class Handler(BaseHTTPRequestHandler):
             if ctx.clear_cookie:
                 ck = SimpleCookie(self.headers.get("Cookie") or "")
                 if COOKIE in ck:
-                    db.execute("DELETE FROM sessions WHERE token_hash=?", (hashlib.sha256(ck[COOKIE].value.encode()).hexdigest(),))
-                    db.commit()
+                    reg.execute("DELETE FROM sessions WHERE token_hash=?", (hashlib.sha256(ck[COOKIE].value.encode()).hexdigest(),))
+                    reg.commit()
                 cookies.append(f"{COOKIE}=; Max-Age=0{flags}")
             if isinstance(res, Raw):
                 return self._send(200, res.data, res.ctype, {"Content-Disposition": f'attachment; filename="{res.filename}"'}, cookies)
@@ -3190,30 +4093,44 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._json(500, {"error": "Unexpected server error"})
         finally:
-            if db:
-                db.close()
+            for conn in (db, reg):
+                if conn is not None:
+                    conn.close()
 
 
 def maintenance_loop():
-    """Every 10 minutes: create due recurring invoices/bills; once a day: write a database backup and prune old ones."""
+    """Every 10 minutes: create due recurring invoices/bills in every book; once a day: back up every book and the people list."""
     while True:
         try:
-            db = connect()
-            n = run_recurring(db)
-            db.commit()
-            if n and VERBOSE:
-                print(f"Recurring: created {n} document(s)")
-            if os.environ.get("VACCOUNTING_AUTOBACKUP", "1") != "0":
-                bdir = Path(os.environ.get("VACCOUNTING_BACKUP_DIR") or Path(DB_PATH).parent / "backups")
+            reg = reg_connect()
+            books = reg.execute("SELECT * FROM books WHERE archived=0").fetchall()
+            backups = os.environ.get("VACCOUNTING_AUTOBACKUP", "1") != "0" and reg.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            bdir = Path(os.environ.get("VACCOUNTING_BACKUP_DIR") or DATA_DIR / "backups")
+
+            def backup(src, prefix):
                 bdir.mkdir(parents=True, exist_ok=True)
-                target = bdir / f"auto-{today_s()}.db"
-                if not target.exists() and db.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
+                target = bdir / f"{prefix}-{today_s()}.db"
+                if not target.exists():
                     dst = sqlite3.connect(str(target))
-                    db.backup(dst)
+                    src.backup(dst)
                     dst.close()
-                    for old in sorted(bdir.glob("auto-*.db"))[:-14]:
+                    for old in sorted(bdir.glob(f"{prefix}-*.db"))[:-14]:
                         old.unlink()
-            db.close()
+            for b in books:
+                try:
+                    db = book_connect(b)
+                    n = run_recurring(db)
+                    db.commit()
+                    if n and VERBOSE:
+                        print(f"Recurring: created {n} document(s) in {b['name']}")
+                    if backups:
+                        backup(db, f"book{b['id']}")
+                    db.close()
+                except Exception:
+                    traceback.print_exc()
+            if backups:
+                backup(reg, "registry")
+            reg.close()
         except Exception:
             traceback.print_exc()
         time.sleep(600)
@@ -3224,25 +4141,32 @@ def main():
     ap = argparse.ArgumentParser(description="VAccounting financial management server")
     ap.add_argument("--host", default=os.environ.get("VACCOUNTING_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("VACCOUNTING_PORT", "8000")))
-    ap.add_argument("--demo", action="store_true", help="create demo company (admin: demo@vaccounting.local / demo12345) if the database is empty")
+    ap.add_argument("--demo", action="store_true", help="create a demo company and a demo family book (login: demo@vaccounting.local / demo12345) if nothing exists yet")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
     VERBOSE = a.verbose
-    init_db()
+    init_registry()
     if a.demo:
-        db = connect()
-        if not db.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
-            uid = db.execute("INSERT INTO users(email,name,pw_hash,role,created_at) VALUES(?,?,?,?,?)", ("demo@vaccounting.local", "Demo Admin", hash_pw("demo12345"), "admin", now())).lastrowid
-            db.execute("INSERT INTO company(id,name) VALUES(1,'Northwind Studio LLC')")
-            db.executemany("INSERT INTO accounts(code,name,type,subtype,is_system) VALUES(?,?,?,?,?)", DEFAULT_ACCOUNTS)
-            seed_demo(db, uid)
-            db.commit()
-            print("Demo company created. Sign in with demo@vaccounting.local / demo12345")
-        db.close()
+        reg = reg_connect()
+        if not reg.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
+            uid = reg.execute("INSERT INTO users(email,name,pw_hash,created_at) VALUES(?,?,?,?)", ("demo@vaccounting.local", "Demo Admin", hash_pw("demo12345"), now())).lastrowid
+            user = {"id": uid, "email": "demo@vaccounting.local", "name": "Demo Admin", "role": "admin", "active": 1}
+            for name, kind, seeder in (("Northwind Studio LLC", "business", seed_demo), ("Our Family", "household", seed_household_demo)):
+                book = create_book(reg, name, kind, uid)
+                reg.commit()
+                db = book_connect(book)
+                seed_book(db, name, kind)
+                ensure_book_user(db, user, "admin")
+                seeder(db, uid)
+                db.commit()
+                db.close()
+            reg.commit()
+            print("Demo created: a company book and a family book. Sign in with demo@vaccounting.local / demo12345")
+        reg.close()
     threading.Thread(target=maintenance_loop, daemon=True).start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True
-    print(f"VAccounting running at http://{a.host}:{a.port}  (database: {DB_PATH})")
+    print(f"VAccounting running at http://{a.host}:{a.port}  (data folder: {DATA_DIR})")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

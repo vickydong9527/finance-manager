@@ -12,3 +12,17 @@ __pycache__/
 *.sqlite
 *.sqlite3
 .DS_Store
+
+.venv/
+venv/
+__pycache__/
+*.pyc
+.idea/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.DS_Store

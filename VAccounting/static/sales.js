@@ -15,18 +15,24 @@ const statusSeg = (base, cur, q) => `<div class="seg">${[["", "All"], ["unpaid",
 
 // ---------------------------------------------------------------- payments
 function payModal(kind, doc) {
-  const accts = kind === "invoice" ? acct.bank() : acct.pay();
+  const accts = kind === "invoice" ? acct.receive() : acct.pay();
   modal({
     title: kind === "invoice" ? `Record payment — ${doc.number}` : `Pay bill — ${doc.number}`,
     submit: kind === "invoice" ? "Record payment" : "Record payment",
-    body: `<div class="grid">${F("Payment date", "date", today(), "required", "date")}${F("Amount", "amount", doc.balance.toFixed(2), 'required inputmode="decimal"', "number").replace("<input", '<input step="0.01" min="0.01"')}
+    body: `<div data-live="pay-method"><div class="grid">${F("Payment date", "date", today(), "required", "date")}${F("Amount", "amount", doc.balance.toFixed(2), 'required inputmode="decimal"', "number").replace("<input", '<input step="0.01" min="0.01"')}
       ${FS(kind === "invoice" ? "Deposit to" : "Paid from", "account_id", opts(accts, "id", acctLabel))}
       ${FS("Method", "method", ["ACH", "Check", "Card", "Cash", "Wire", "Other"].map((m) => `<option>${m}</option>`).join(""))}
-      ${F("Reference (check #, confirmation)", "reference")}${F("Memo", "memo")}</div>
+      ${F("Reference (check #, confirmation)", "reference")}${F("Memo", "memo")}</div></div>
       <p class="muted" style="margin:12px 0 0">Balance due ${moneyTxt(doc.balance)}. Partial payments are fine.</p>`,
     onSubmit: async (f, d) => { await api("POST", `/${kind}s/${doc.id}/payments`, d); closeModal(); toast("Payment recorded"); route(); },
   });
 }
+LIVE["pay-method"] = (t) => {
+  if (t.name !== "method") return;
+  const sel = $(".overlay select[name=account_id]"), list = S.accounts.filter((a) => a.active);
+  const want = t.value === "Cash" ? list.find((a) => a.subtype === "cash") : ["Card", "Check"].includes(t.value) ? list.find((a) => a.subtype === "undeposited") : list.find((a) => a.subtype === "bank");
+  if (sel && want && [...sel.options].some((o) => o.value === String(want.id))) sel.value = want.id;
+};
 ACT["pay-doc"] = async (el) => { const kind = el.dataset.kind; payModal(kind, await api("GET", `/${kind}s/${el.dataset.id}`)); };
 ACT["credit-invoice"] = async (el) => {
   const d = await api("GET", `/invoices/${el.dataset.id}`);
@@ -263,6 +269,7 @@ FORMS.bill = async (f, d) => {
 
 // ---------------------------------------------------------------- expenses
 function expenseModal() {
+  if (isHome()) return spendingModal();
   modal({
     title: "Add expense", submit: "Save expense", wide: true,
     body: `<div class="grid">${F("Date", "date", today(), "required", "date")}${F("Amount", "amount", "", 'required inputmode="decimal" placeholder="0.00"', "number").replace("<input", '<input step="0.01" min="0.01"')}
@@ -283,7 +290,7 @@ page(/^\/expenses$/, async (m, q) => {
   LAST.expenses = { file: "expenses.csv", head: ["Date", "Payee", "Category", "Paid from", "Amount", "Memo", "Status"], rows: list.map((e) => [e.date, e.payee_name, e.category, e.paid_from, e.amount, e.memo, e.voided ? "void" : ""]) };
   const total = list.filter((e) => !e.voided).reduce((a, e) => a + e.amount, 0);
   if (q.new && can.write()) after(expenseModal);
-  return pageTop("Expenses", `${moneyTxt(total)} in this view`, `<button class="btn" data-act="csv" data-name="expenses">Export CSV</button>${can.write() ? '<button class="btn primary" data-act="new-expense">Add expense</button>' : ""}`) +
+  return pageTop(isHome() ? "Spending" : "Expenses", `${moneyTxt(total)} in this view`, `<button class="btn" data-act="csv" data-name="expenses">Export CSV</button>${can.write() ? `<button class="btn primary" data-act="new-expense">${isHome() ? "Add spending" : "Add expense"}</button>` : ""}`) +
     `<form data-form="list-search" data-base="#/expenses" class="row wrap controls" style="margin-bottom:14px"><input type="search" name="q" value="${esc(q.q || "")}" placeholder="Search payee, category, memo" style="max-width:280px"><label class="row muted">From <input type="date" name="start" value="${esc(start)}" style="width:auto"></label><label class="row muted">To <input type="date" name="end" value="${esc(end)}" style="width:auto"></label><button class="btn">Filter</button></form>
     <div class="panel">${table([
       { label: "Date", f: (e) => fmtDate(e.date) }, { label: "Payee", f: (e) => esc(e.payee_name || "—") }, { label: "Category", f: (e) => esc(e.category) }, { label: "Paid from", f: (e) => esc(e.paid_from) },

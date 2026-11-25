@@ -277,6 +277,67 @@ try:
     s, yl = a.call("GET", "/api/year-end?year=2026"); a.call("POST", f"/api/journal/{[x for x in yl['closes'] if not x['reversed_by']][0]['id']}/reverse")
     s, tb = a.call("GET", "/api/reports/trial-balance?end=2026-12-31"); check("TB balanced at the end of stage-2 tests", tb["balanced"])
 
+
+    # ---- cash sales, drawer, deposits, counts
+    accts_now = a.call("GET", "/api/accounts")[1]
+    cash_id = [x["id"] for x in accts_now if x["code"] == "1050"][0]; und_id = [x["id"] for x in accts_now if x["code"] == "1060"][0]
+    def summ():
+        return a.call("GET", "/api/cash/summary")[1]
+    d0 = summ()["drawer"]; u0 = summ()["undeposited"]
+    s, cs1 = a.call("POST", "/api/cash/sales", {"date": "2026-11-18", "amount": 100, "tax_rate": 6.25, "method": "cash", "memo": "Counter sales"}); check("record cash sale", s == 200, cs1)
+    s, cs2 = a.call("POST", "/api/cash/sales", {"date": "2026-11-18", "amount": 200, "method": "card", "memo": "Card terminal"}); check("record card sale", s == 200)
+    s, r = a.call("POST", "/api/cash/sales", {"date": "2026-11-18", "amount": 0, "method": "cash"}); check("zero sale rejected", s == 400)
+    s, r = a.call("POST", "/api/cash/sales", {"date": "2026-11-18", "amount": 5, "method": "barter"}); check("unknown method rejected", s == 400)
+    sm = summ(); check("cash goes to the drawer, card to undeposited", abs(sm["drawer"] - d0 - 106.25) < 0.005 and abs(sm["undeposited"] - u0 - 200) < 0.005, sm)
+    s, lst = a.call("GET", "/api/cash/sales?start=2026-11-01&end=2026-11-30"); check("sales list with totals and who entered", s == 200 and lst["totals"]["cash"] >= 106.25 and lst["sales"][0]["entered_by"] == "Ann" and lst["tax"] >= 6.25, lst["totals"])
+    s, tb = a.call("GET", "/api/reports/trial-balance?end=2026-12-31"); check("TB balanced with cash sales", tb["balanced"])
+    s, ip = a.call("POST", f"/api/invoices/{ci['id']}/payments", {"date": "2026-11-19", "amount": 50, "account_id": cash_id, "method": "Cash"}); check("invoice paid in cash goes to the drawer", s == 200, ip)
+    s, ex = a.call("POST", "/api/expenses", {"date": "2026-11-19", "payee": "Postage", "account_id": acc["6040"], "pay_account_id": cash_id, "amount": 12.5}); check("expense paid from the drawer", s == 200, ex)
+    drawer = summ()["drawer"]; check("drawer = prior + 106.25 + 50 - 12.50", abs(drawer - (d0 + 106.25 + 50 - 12.5)) < 0.005, (d0, drawer))
+    s, r = a.call("POST", "/api/cash/deposits", {"date": "2026-11-20", "amount": drawer + 500, "source": "cash", "account_id": chk}); check("cannot deposit more cash than is recorded", s == 409 and "recorded" in r["error"], r)
+    s, r = a.call("POST", "/api/cash/deposits", {"date": "2026-11-20", "amount": 10, "source": "cash", "account_id": acc["6080"]}); check("deposit must go to a bank account", s == 400)
+    chk_before = [x for x in a.call("GET", "/api/accounts")[1] if x["code"] == "1000"][0]["balance"]
+    s, dp1 = a.call("POST", "/api/cash/deposits", {"date": "2026-11-20", "amount": 137.5, "source": "cash", "account_id": chk, "memo": "Slip 1042"}); check("deposit cash to bank", s == 200, dp1)
+    chk_after = [x for x in a.call("GET", "/api/accounts")[1] if x["code"] == "1000"][0]["balance"]
+    check("bank up by the deposit, drawer down by it", abs(chk_after - chk_before - 137.5) < 0.005 and abs(summ()["drawer"] - (drawer - 137.5)) < 0.005, (chk_before, chk_after))
+    s, dp2 = a.call("POST", "/api/cash/deposits", {"date": "2026-11-20", "amount": 200, "fee": 6.1, "source": "undeposited", "account_id": chk}); check("card batch deposit net of processor fee", s == 200, dp2)
+    chk_after2 = [x for x in a.call("GET", "/api/accounts")[1] if x["code"] == "1000"][0]["balance"]; check("bank got 193.90, fee booked", abs(chk_after2 - chk_after - 193.9) < 0.005)
+    dep = [x for x in summ()["deposits"] if x["id"] == dp1["id"]][0]; check("deposit starts as waiting for the statement", dep["status"] == "waiting", dep)
+    s, r = a.call("POST", f"/api/bank/{chk}/import", {"csv": "Date,Description,Amount\n11/20/2026,DEPOSIT SLIP 1042,137.50", "commit": True, "auto_match": True}); check("bank statement line imported and matched", r.get("matched") == 1, r)
+    dep = [x for x in summ()["deposits"] if x["id"] == dp1["id"]][0]; check("deposit confirmed on the bank statement", dep["status"] == "confirmed", dep)
+    expected = summ()["drawer"]
+    s, k1 = a.call("POST", "/api/cash/counts", {"date": "2026-11-21", "counted": expected - 1.25, "adjust": True, "note": "End of day"}); check("count short by 1.25 and adjust", s == 200 and k1["difference"] == -1.25 and k1["adjusted"], k1)
+    check("drawer now matches the count; over/short expense booked", abs(summ()["drawer"] - (expected - 1.25)) < 0.005 and [x for x in a.call("GET", "/api/accounts")[1] if x["code"] == "6160"][0]["balance"] == 1.25)
+    s, k2 = a.call("POST", "/api/cash/counts", {"date": "2026-11-22", "counted": summ()["drawer"] + 3, "adjust": False}); check("count logged without adjusting leaves books unchanged", s == 200 and k2["difference"] == 3.0 and not k2["adjusted"])
+    s, vs = a.call("POST", "/api/cash/sales", {"date": "2026-11-22", "amount": 10, "method": "cash"}); before = summ()["drawer"]
+    s, r = a.call("POST", f"/api/cash/sales/{vs['id']}/void"); check("void a cash sale", s == 200 and abs(summ()["drawer"] - (before - 10)) < 0.005)
+    s, r = a.call("POST", f"/api/cash/sales/{vs['id']}/void"); check("cannot void twice", s == 409)
+    sm = summ(); check("alerts mention voids and short counts", any("voided" in x for x in sm["alerts"]) and any("short" in x for x in sm["alerts"]), sm["alerts"])
+    s, r = a.call("POST", f"/api/cash/deposits/{dp2['id']}/void"); check("void a deposit", s == 200)
+    s, cc = a.call("GET", "/api/reports/cash-control?start=2026-11-01&end=2026-11-30")
+    closing = [x for x in cc["rows"] if x["label"].startswith("Closing")][0]["net"]; check("cash-control closing balance equals the drawer", abs(closing - summ()["drawer"]) < 0.005, (closing, summ()["drawer"]))
+    s, rc = a.call("GET", "/api/reports/receipts?start=2026-11-01&end=2026-11-30"); tot = [x for x in rc["rows"] if x["label"] == "Total"][0]
+    check("receipts by method: cash and card present; total adds up", tot["cash"] >= 156.25 and tot["card"] >= 200 and abs(tot["total"] - (tot["cash"] + tot["card"] + tot["check"] + tot["transfer"] + tot["other"])) < 0.005, tot)
+    s, tb = a.call("GET", "/api/reports/trial-balance?end=2026-12-31"); check("TB balanced after all cash operations", tb["balanced"])
+
+
+    # ---- owner home snapshot
+    s, ow = a.call("GET", "/api/owner"); check("owner snapshot loads", s == 200 and all(k in ow for k in ("tiles", "methods", "metrics", "cash", "owed", "owe", "watch", "series", "activity", "label")), list(ow))
+    from datetime import date as _dd
+    first = _dd.today().replace(day=1).isoformat(); tdy = _dd.today().isoformat()
+    s, pl = a.call("GET", f"/api/reports/pnl?start={first}&end={tdy}"); rev = [x for x in pl["rows"] if x["label"] == "Total Revenue"]
+    check("home 'sales' equals the P&L revenue", abs(ow["tiles"]["revenue"] - (rev[0]["amount"] if rev else 0)) < 0.005, (ow["tiles"], rev))
+    s, rc = a.call("GET", f"/api/reports/receipts?start={first}&end={tdy}"); rt = [x for x in rc["rows"] if x["label"] == "Total"]
+    check("home 'money received' equals the receipts report and its methods add up", abs(ow["tiles"]["received"] - (rt[0]["total"] if rt else 0)) < 0.005 and abs(sum(ow["methods"].values()) - ow["tiles"]["received"]) < 0.005, (ow["tiles"], rt))
+    s, invs = a.call("GET", "/api/invoices"); check("owed-to-you total equals open invoices", abs(ow["ar_total"] - sum(i["balance"] for i in invs if i["status"] != "void")) < 0.005, (ow["ar_total"],))
+    s, bl = a.call("GET", "/api/bills"); check("you-owe total equals open bills", abs(ow["ap_total"] - sum(b["balance"] for b in bl if b["status"] != "void")) < 0.005)
+    s, ds = a.call("GET", "/api/dashboard"); check("home cash = bank + drawer", abs(ow["cash"]["total"] - (ds["cash"] + ds["drawer"])) < 0.005, (ow["cash"], ds["cash"], ds["drawer"]))
+    check("five comparison metrics with last month and last year", [m["key"] for m in ow["metrics"]] == ["received", "revenue", "spending", "labor", "profit"] and all({"cur", "prev", "ly", "good_up", "label"} <= set(m) for m in ow["metrics"]))
+    check("watch items are well-formed", all({"level", "text", "link"} <= set(x) and x["level"] in ("warn", "info", "bad") for x in ow["watch"]), ow["watch"])
+    check("recent activity shows who did what", len(ow["activity"]) >= 3 and all(x["user_name"] and x["action"] for x in ow["activity"]), ow["activity"][:2])
+    s, r = a.call("GET", "/api/owner?month=2026-13"); check("bad month rejected", s == 400, r)
+    s, old = a.call("GET", "/api/owner?month=2026-10"); check("past month can be viewed", s == 200 and old["partial"] is False and old["label"] == "October 2026", old.get("label"))
+
     # roles
     s, r = a.call("POST", "/api/users", {"email": "view@x.com", "name": "Vic", "password": "viewer1234", "role": "viewer"}); check("create viewer", s == 200, r)
     s, r = a.call("POST", "/api/users", {"email": "acct@x.com", "name": "Acc", "password": "acct12345", "role": "accountant"}); check("create accountant", s == 200)
@@ -287,6 +348,66 @@ try:
     ac = Client(); ac.call("POST", "/api/auth/login", {"email": "acct@x.com", "password": "acct12345"})
     s, r = ac.call("POST", "/api/expenses", {"date": "2026-11-15", "payee": "X", "account_id": acc["6090"], "pay_account_id": acc["1000"], "amount": 5}); check("accountant can write", s == 200)
     s, r = ac.call("PUT", "/api/company", co); check("accountant cannot edit company", s == 403)
+    # ---- several books: companies and a family, isolated from each other
+    s, st = a.call("GET", "/api/status"); first_book = st["book"]["id"]; check("status lists the books you can open", len(st["books"]) == 1 and st["book"]["kind"] == "business" and st["book"]["role"] == "admin", st)
+    s, b2 = a.call("POST", "/api/books", {"name": "Second Co LLC", "kind": "business"}); check("create a second company book", s == 200 and b2["kind"] == "business", b2)
+    s, bh = a.call("POST", "/api/books", {"name": "Our Family", "kind": "household"}); check("create a family book", s == 200 and bh["kind"] == "household", bh)
+    s, r = a.call("POST", "/api/books", {"name": "x", "kind": "spaceship"}); check("unknown book kind rejected", s == 400)
+    B2, BH = {"X-Book": str(b2["id"])}, {"X-Book": str(bh["id"])}
+    s, r = a.call("POST", "/api/contacts", {"kind": "customer", "name": "Second Co Customer"}, headers=B2); check("add a customer in book 2", s == 200)
+    s, l2 = a.call("GET", "/api/contacts?kind=customer", headers=B2); s, l1 = a.call("GET", "/api/contacts?kind=customer")
+    check("books are isolated: customers do not leak between books", [x["name"] for x in l2] == ["Second Co Customer"] and "Second Co Customer" not in [x["name"] for x in l1], ([x["name"] for x in l2], len(l1)))
+    s, i2 = a.call("GET", "/api/invoices", headers=B2); check("book 2 starts with no invoices", i2 == [])
+    s, ac2 = a.call("GET", "/api/accounts", headers=B2); check("a new company book gets the business chart of accounts", any(x["name"] == "Accounts Receivable" for x in ac2))
+    s, ach = a.call("GET", "/api/accounts", headers=BH); names = [x["name"] for x in ach]; check("family book has a household chart of accounts", "Groceries" in names and "Mortgage" in names and "Accounts Receivable" not in names, names[:8])
+    s, co = a.call("GET", "/api/company", headers=BH); check("family book is marked as household", co["kind"] == "household")
+    hacc = {x["code"]: x["id"] for x in ach}
+    s, inc = a.call("POST", "/api/income", {"date": "2026-11-03", "amount": 3000, "account_id": hacc["4000"], "deposit_account_id": hacc["1000"], "payer": "Employer"}, headers=BH); check("record income", s == 200, inc)
+    s, r = a.call("POST", "/api/income", {"date": "2026-11-03", "amount": 5, "account_id": hacc["6020"], "deposit_account_id": hacc["1000"]}, headers=BH); check("income must use an income category", s == 400)
+    s, r = a.call("POST", "/api/expenses", {"date": "2026-11-05", "payee": "Grocery store", "account_id": hacc["6020"], "pay_account_id": hacc["1000"], "amount": 120}, headers=BH); check("record family spending", s == 200, r)
+    s, tr = a.call("POST", "/api/transfers", {"date": "2026-11-06", "from_account_id": hacc["1000"], "to_account_id": hacc["1010"], "amount": 500, "memo": "Savings"}, headers=BH); check("transfer to savings", s == 200, tr)
+    s, r = a.call("POST", "/api/transfers", {"date": "2026-11-06", "from_account_id": hacc["1000"], "to_account_id": hacc["1000"], "amount": 5}, headers=BH); check("transfer needs two different accounts", s == 400)
+    s, r = a.call("POST", "/api/transfers", {"date": "2026-11-06", "from_account_id": hacc["1000"], "to_account_id": hacc["6020"], "amount": 5}, headers=BH); check("transfer only between assets and liabilities", s == 400)
+    s, il = a.call("GET", "/api/income?start=2026-11-01&end=2026-11-30", headers=BH); check("income list", il["total"] == 3000.0 and il["entries"][0]["source_name"] == "Salary & Wages" and il["entries"][0]["deposit_name"] == "Checking" and il["entries"][0]["entered_by"] == "Ann", il)
+    s, tl = a.call("GET", "/api/transfers?start=2026-11-01&end=2026-11-30", headers=BH); check("transfer list", tl["entries"][0]["from_name"] == "Checking" and tl["entries"][0]["to_name"] == "Savings" and tl["entries"][0]["amount"] == 500.0, tl)
+    s, hm = a.call("GET", "/api/household/home?month=2026-11", headers=BH)
+    check("family home: income, spending, saved, savings rate", hm["income"] == 3000.0 and hm["spending"] == 120.0 and hm["saved"] == 2880.0 and hm["savings_rate"] == 96, {k: hm[k] for k in ("income", "spending", "saved", "savings_rate")})
+    check("family home: accounts and net worth", abs(sum(x["balance"] for x in hm["money"]) - 2880.0) < 0.005 and hm["net_worth"] == 2880.0 and hm["categories"][0]["name"] == "Groceries" and hm["categories"][0]["amount"] == 120.0, (hm["money"], hm["net_worth"]))
+    s, yr = a.call("GET", "/api/budgets", headers=BH)
+    s, r = a.call("PUT", "/api/budgets", {"year": yr["year"], "items": [{"account_id": hacc["6020"], "amount": 2400}]}, headers=BH); check("save yearly budget for a category", s == 200)
+    s, hb = a.call("GET", "/api/household/budget?month=2026-11", headers=BH); g = [x for x in hb["categories"] if x["name"] == "Groceries"][0]
+    check("monthly budget: 200 budget, 120 spent, 80 left, 60%", g["budget"] == 200.0 and g["spent"] == 120.0 and g["remaining"] == 80.0 and g["pct"] == 60, g)
+    s, sp = a.call("GET", "/api/reports/spending?start=2026-11-01&end=2026-11-30", headers=BH); check("spending by category report", sp["rows"][-1]["amount"] == 120.0 and sp["rows"][0]["label"] == "Groceries" and sp["rows"][0]["pct"] == "100%", sp["rows"])
+    s, ie = a.call("GET", "/api/reports/income-expense?start=2026-11-01&end=2026-11-30", headers=BH); check("income vs spending report", ie["rows"][-1]["income"] == 3000.0 and ie["rows"][-1]["saved"] == 2880.0 and ie["rows"][-1]["rate"] == "96%", ie["rows"])
+    s, tb = a.call("GET", "/api/reports/trial-balance?end=2026-12-31", headers=BH); check("family trial balance balances", tb["balanced"])
+    s, r = a.call("POST", f"/api/journal/{inc['id']}/reverse", headers=BH); check("income entry can be voided", s == 200, r)
+    s, il = a.call("GET", "/api/income?start=2026-11-01&end=2026-11-30", headers=BH); check("voided income is no longer counted", il["total"] == 0.0)
+    s, r = a.call("POST", f"/api/journal/{tr['id']}/reverse", headers=BH); check("transfer can be voided", s == 200)
+    s, c1 = a.call("GET", "/api/company"); s, r = a.call("GET", "/api/invoices"); check("the main company book is untouched by family activity", s == 200 and c1["kind"] == "business")
+
+    # people and access are per book
+    s, r = a.call("POST", "/api/users", {"email": "bob@x.com", "name": "Bob", "password": "bobpass123", "role": "viewer"}); check("add Bob to the first book as viewer", s == 200 and r["existing"] is False, r); bob_id = r["id"]
+    bob = Client(); s, r = bob.call("POST", "/api/auth/login", {"email": "bob@x.com", "password": "bobpass123"}); check("Bob logs in", s == 200 and len(r["books"]) == 1, r)
+    s, bs = bob.call("GET", "/api/status", headers=B2); check("Bob asking for a book he is not in is given his own book instead", bs["book"]["id"] == first_book and len(bs["books"]) == 1, bs["book"])
+    s, bl = bob.call("GET", "/api/contacts?kind=customer", headers=B2); check("Bob cannot see the other company's customers", "Second Co Customer" not in [x["name"] for x in bl])
+    s, r = a.call("POST", "/api/users", {"email": "bob@x.com", "name": "Bob", "role": "accountant"}, headers=B2); check("give an existing login access to book 2 (no new password)", s == 200 and r["existing"] is True, r)
+    s, bs = bob.call("GET", "/api/status", headers=B2); check("Bob now sees two books, with a different role in each", sorted(b["role"] for b in bs["books"]) == ["accountant", "viewer"] and bs["book"]["id"] == b2["id"] and bs["book"]["role"] == "accountant", bs["books"])
+    s, r = bob.call("POST", "/api/contacts", {"kind": "customer", "name": "Added by Bob"}, headers=B2); check("Bob can write in book 2 (accountant)", s == 200)
+    s, r = bob.call("POST", "/api/contacts", {"kind": "customer", "name": "Nope"}); check("Bob cannot write in book 1 (viewer)", s == 403)
+    s, r = a.call("POST", "/api/users", {"email": "bob@x.com", "name": "Bob", "role": "viewer"}, headers=B2); check("cannot add the same person twice", s == 409)
+    s, r = a.call("PUT", f"/api/users/{bob_id}", {"role": "accountant", "password": "newbobpass1"}, headers=B2); check("admin of all of Bob's books can reset his password", s == 200, r)
+    s, b3 = bob.call("POST", "/api/books", {"name": "Bob's Side Business", "kind": "business"}); B3 = {"X-Book": str(b3["id"])}
+    s, r = bob.call("POST", "/api/users", {"email": "ann@x.com", "name": "Ann", "role": "viewer"}, headers=B3); check("Bob adds Ann to his own book", s == 200 and r["existing"] is True)
+    s, r = a.call("PUT", f"/api/users/{bob_id}", {"role": "accountant", "password": "hijack12345"}, headers=B2); check("cannot reset the password of someone who also uses books you do not administer", s == 403, r)
+    s, ul = a.call("GET", "/api/users", headers=B2); check("people list is per book", sorted(u["email"] for u in ul) == ["ann@x.com", "bob@x.com"], ul)
+    s, r = a.call("PUT", "/api/company", dict(co, name="Second Co Renamed"), headers=B2); s, st = a.call("GET", "/api/status"); check("renaming a book updates the book list", any(b["name"] == "Second Co Renamed" for b in st["books"]), st["books"])
+    req = urllib.request.Request(BASE + "/api/backup", headers={"X-Requested-With": "vaccounting", "X-Book": str(b2["id"])}); check("backup downloads the chosen book", a.op.open(req).read()[:15] == b"SQLite format 3")
+    v2 = Client(); v2.call("POST", "/api/auth/login", {"email": "view@x.com", "password": "viewer1234"})
+    s, r = v2.call("POST", f"/api/books/{first_book}/archive"); check("only a book admin can archive it", s == 403, r)
+    s, r = a.call("POST", f"/api/books/{b2['id']}/archive"); s, st = a.call("GET", "/api/status"); check("archive a book", s == 200 and all(b["id"] != b2["id"] for b in st["books"]), st["books"])
+    s, r = a.call("POST", "/api/auth/logout"); s, r = a.call("GET", "/api/books"); check("books list needs sign-in", s == 401)
+    s, r = a.call("POST", "/api/auth/login", {"email": "ann@x.com", "password": "password123"}); check("sign back in as Ann", s == 200 and len(r["books"]) >= 2, r)
+
     # login throttle
     bad = Client()
     codes = [bad.call("POST", "/api/auth/login", {"email": "ann@x.com", "password": "wrong"})[0] for _ in range(7)]
