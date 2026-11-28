@@ -33,7 +33,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, quote
 
 BASE = Path(__file__).resolve().parent
 _legacy = BASE / "data" / "tally.db"  # keep existing data from the old project name
@@ -2940,7 +2940,7 @@ def r_estimate_del(c):
 # ---- attachments (receipts, contracts)
 
 ATT_EXT = {"pdf", "png", "jpg", "jpeg", "gif", "webp", "csv", "txt", "doc", "docx", "xls", "xlsx", "heic"}
-ATT_ENTITIES = {"invoice": "invoices", "bill": "bills", "expense": "expenses", "estimate": "estimates", "project": "projects"}
+ATT_ENTITIES = {"journal": "journal_entries", "invoice": "invoices", "bill": "bills", "expense": "expenses", "estimate": "estimates", "project": "projects"}
 
 
 @route("GET", "/api/attachments")
@@ -2992,6 +2992,66 @@ def r_attachment_del(c):
     c.db.execute("DELETE FROM attachments WHERE id=?", (c.p["id"],))
     audit(c.db, c.user, "attachment_delete", r["entity"], r["entity_id"], r["filename"])
     return {"ok": True}
+
+
+# ---- unified daily bookkeeping (the existing journal remains authoritative)
+
+def bookkeeping_records(c):
+    sql = 'SELECT j.*, e.memo AS expense_note, e.payee, e.reference, e.project_id, e.id AS expense_id FROM journal_entries j LEFT JOIN expenses e ON j.source=\'expense\' AND e.id=j.source_id WHERE 1=1'
+    args = []
+    start, end = c.qs('start'), c.qs('end')
+    if start: start = pdate(start); sql += ' AND j.date>=?'; args.append(start)
+    if end: end = pdate(end); sql += ' AND j.date<=?'; args.append(end)
+    if start and end and start > end: raise ApiError(400, 'Start must not be after end')
+    out = []
+    for r in rows(c.db.execute(sql+' ORDER BY j.date DESC,j.id DESC',args)):
+        lines = rows(c.db.execute('SELECT a.name,a.type,a.code,l.debit,l.credit FROM journal_lines l JOIN accounts a ON a.id=l.account_id WHERE l.entry_id=? ORDER BY l.id',(r['id'],)))
+        targets = [('journal',r['id'])]
+        if r['source'] in ('expense','invoice','bill') and r['source_id']: targets.append((r['source'],r['source_id']))
+        files=[]
+        for ent,eid in targets:
+            files.extend(rows(c.db.execute('SELECT id,filename,size FROM attachments WHERE entity=? AND entity_id=? ORDER BY id',(ent,eid))))
+        revenue=sum(l['credit']-l['debit'] for l in lines if l['type']=='revenue')
+        cost=sum(l['debit']-l['credit'] for l in lines if l['type']=='expense')
+        # Reversals are actual ledger entries; totals use net postings, not gross movements.
+        r.update(lines=[dict(l,debit=D(l['debit']),credit=D(l['credit'])) for l in lines],amount=D(sum(l['debit'] for l in lines)),revenue=D(revenue),cost=D(cost),files=files,notes=r['expense_note'] or '',category=', '.join(l['name'] for l in lines if l['type'] in ('revenue','expense')),accounts=', '.join(l['name'] for l in lines))
+        out.append(r)
+    source=c.qs('source'); query=(c.qs('q') or '').casefold()
+    return [r for r in out if (not source or r['source']==source) and (not query or query in ' '.join(str(r.get(k) or '') for k in ('memo','notes','payee','reference','accounts')).casefold())]
+
+@route('GET','/api/bookkeeping')
+def r_bookkeeping(c):
+    return bookkeeping_records(c)
+
+@route('GET','/api/bookkeeping/export')
+def r_bookkeeping_export(c):
+    import zipfile
+    from bookkeeping import xlsx
+    records=bookkeeping_records(c)
+    transactions=[['Journal ID','Date','Source','Description','Notes','Payee','Reference','Project ID','Accounts','Debit total','Net revenue','Net expense','Reversed by','Attachments']]
+    lines=[['Journal ID','Date','Account code','Account','Debit','Credit']]
+    files=[['Journal ID','Attachment ID','Filename','Archive path']]
+    payloads={}
+    for r in records:
+        transactions.append([r['id'],r['date'],r['source'],r['memo'],r['notes'],r['payee'],r['reference'],r['project_id'],r['accounts'],r['amount'],r['revenue'],r['cost'],r['reversed_by'],', '.join(f['filename'] for f in r['files'])])
+        for l in r['lines']: lines.append([r['id'],r['date'],l['code'],l['name'],l['debit'],l['credit']])
+        for f in r['files']:
+            name=re.sub(r'[^\w. -]','_',f['filename'])[:150] or 'file'
+            path=f"receipts/{f['id']}_{name}"
+            files.append([r['id'],f['id'],f['filename'],path])
+            payloads[f['id']]=path
+    rev=round(sum(r['revenue'] for r in records),2); cost=round(sum(r['cost'] for r in records),2)
+    summary=[['Metric','Value'],['Book',c.book['name']],['Start',c.qs('start') or 'All'],['End',c.qs('end') or 'All'],['Entries',len(records)],['Net posted revenue',rev],['Net posted expense',cost],['Net income',round(rev-cost,2)],['Basis','Ledger postings; includes reversals and closing entries; not cash flow']]
+    data=xlsx([('Summary',summary),('Transactions',transactions),('Journal lines',lines),('Attachments',files)])
+    if c.qs('format')=='zip':
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
+            z.writestr('bookkeeping.xlsx',data)
+            for fid,path in payloads.items():
+                f=c.db.execute('SELECT data FROM attachments WHERE id=?',(fid,)).fetchone()
+                if f: z.writestr(path,bytes(f['data']))
+        return Raw(buf.getvalue(),'application/zip','bookkeeping.zip')
+    return Raw(data,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','bookkeeping.xlsx')
 
 
 # ---- tax rates
@@ -4083,7 +4143,7 @@ class Handler(BaseHTTPRequestHandler):
                     reg.commit()
                 cookies.append(f"{COOKIE}=; Max-Age=0{flags}")
             if isinstance(res, Raw):
-                return self._send(200, res.data, res.ctype, {"Content-Disposition": f'attachment; filename="{res.filename}"'}, cookies)
+                return self._send(200, res.data, res.ctype, {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(res.filename or "download", safe="")}, cookies)
             self._json(200, res, cookies)
         except ApiError as e:
             self._json(e.status, {"error": e.msg})

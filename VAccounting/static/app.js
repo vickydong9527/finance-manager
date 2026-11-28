@@ -181,7 +181,7 @@ ACT.logout = async () => { await api("POST", "/auth/logout").catch(() => {}); S.
 
 // ---------------------------------------------------------------- shell & router
 const NAV_BUSINESS = [
-  ["Today", [["dashboard", "Home"]]],
+  ["Today", [["dashboard", "Home"], ["bookkeeping", "Daily bookkeeping"]]],
   ["Sales & cash", [["cash", "Daily sales & cash"], ["invoices", "Invoices"], ["estimates", "Estimates"], ["customers", "Customers"]]],
   ["Spending", [["expenses", "Expenses"], ["bills", "Bills to pay"], ["vendors", "Vendors"]]],
   ["Bank", [["banking", "Bank matching"], ["transfers", "Transfers"]]],
@@ -191,7 +191,7 @@ const NAV_BUSINESS = [
   ["Company", [["settings", "Settings"]]],
 ];
 const NAV_HOUSEHOLD = [
-  ["Today", [["dashboard", "Home"]]],
+  ["Today", [["dashboard", "Home"], ["bookkeeping", "Daily bookkeeping"]]],
   ["Money", [["expenses", "Spending"], ["income", "Income"], ["transfers", "Transfers"], ["budget", "Budget"]]],
   ["Accounts", [["money", "Accounts & net worth"], ["banking", "Bank matching"]]],
   ["Reports", [["reports", "All reports"]]],

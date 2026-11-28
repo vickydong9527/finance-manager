@@ -135,3 +135,6 @@ docker compose up -d --build     # http://localhost:8000 ，数据和自动备�
 
 银行直连（Plaid 等自动拉取流水）、发票邮件发送与在线支付（Stripe）、工资单、多币种、
 固定资产折旧、供应商信用单、客户预付款、多仓库与批次库存、多公司、PostgreSQL。
+
+### Daily bookkeeping
+Open **Daily bookkeeping** in either business or household books. Use Add expense, Add income, or Transfer to post into the existing ledger. Enter a memo/note in the existing entry form. Select Files on the saved entry to upload multiple receipts or documents (5 MB each). Existing expense, bill and invoice attachments are included in the unified list. Choose a date range (inclusive), current day/week/month/quarter/year or all records, source or search; Excel and ZIP export the same filtered journal without the legacy journal list's 300-entry limit. XLSX contains Summary, Transactions, Journal lines and Attachments sheets. ZIP also contains original attachment bytes indexed by attachment ID. Totals are net revenue/expense postings, including reversals and closing entries, not cash flow or tax-return totals. Exports operate on the selected book. No third-party runtime packages are required. For large books, exports are currently generated in memory. Files are downloaded rather than rendered inline. Run `python tests_bookkeeping.py` for the new API smoke test.

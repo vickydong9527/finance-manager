@@ -5,24 +5,19 @@
 const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 async function attachPanel(entity, id) {
   const list = await api("GET", `/attachments?entity=${entity}&id=${id}`);
-  return `<div class="panel no-print" style="margin-top:20px;max-width:860px"><div class="hd"><h3>Attachments</h3>${can.write() ? `<label class="btn sm" style="cursor:pointer">Add file<input type="file" hidden data-live="att-upload" data-entity="${entity}" data-id="${id}"></label>` : ""}</div>
+  return `<div class="panel no-print" style="margin-top:20px;max-width:860px"><div class="hd"><h3>Attachments</h3>${can.write() ? `<label class="btn sm" style="cursor:pointer">Add file<input type="file" multiple hidden data-live="att-upload" data-entity="${entity}" data-id="${id}"></label>` : ""}</div>
     ${list.length ? table([{ label: "File", f: (a) => `<a href="#" data-act="att-dl" data-id="${a.id}" data-name="${esc(a.filename)}">${esc(a.filename)}</a>` }, { label: "Size", m: 1, f: (a) => fmtSize(a.size) }, { label: "Added", f: (a) => esc(a.created_at.slice(0, 10)) },
       { label: "", f: (a) => (can.write() ? `<button class="btn sm danger" data-act="att-del" data-id="${a.id}">Remove</button>` : "") }], list)
       : `<div class="muted" style="padding:18px">No files yet. Attach receipts, contracts or PDFs (up to 5 MB each).</div>`}</div>`;
 }
 LIVE["att-upload"] = (t, ev) => {
   if (ev && ev.type === "input") return;
-  const f = t.files[0]; if (!f) return;
-  if (f.size > 5 * 1024 * 1024) { toast("Files are limited to 5 MB", true); t.value = ""; return; }
-  const rd = new FileReader();
-  rd.onload = async () => {
-    try {
-      await api("POST", "/attachments", { entity: t.dataset.entity, entity_id: t.dataset.id, filename: f.name, mime: f.type, data: String(rd.result).split(",")[1] });
-      toast("File added"); route();
-    } catch (err) { toast(err.message, true); }
-    t.value = "";
-  };
-  rd.readAsDataURL(f);
+  const files = Array.from(t.files); t.value = "";
+  (async () => { let count=0; for(const f of files) { try {
+    if(f.size>5*1024*1024) throw new Error("Files are limited to 5 MB");
+    const data=await new Promise((resolve,reject)=>{const rd=new FileReader();rd.onload=()=>resolve(String(rd.result).split(",")[1]);rd.onerror=reject;rd.readAsDataURL(f);});
+    await api("POST","/attachments",{entity:t.dataset.entity,entity_id:t.dataset.id,filename:f.name,mime:f.type,data});count++;
+  } catch(err){toast(`${f.name}: ${err.message||"Upload failed"}`,true);} } if(count){toast(`${count} file(s) added`);route();} })();
 };
 ACT["att-dl"] = async (el) => {
   const res = await fetch(`/api/attachments/${el.dataset.id}/download`, { credentials: "same-origin", headers: bookHdr() });
