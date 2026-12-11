@@ -53,6 +53,11 @@ page(/^\/dashboard$/, async (m, q) => {
         <div class="ruled" style="margin-top:12px">${Object.entries(o.methods).filter(([, v]) => v > 0).map(([k, v]) => `<div><span><i class="swatch" style="background:${METHOD_COLORS[k]}"></i>${METHOD_NAMES[k]}</span><span class="num">${moneyTxt(v)} <span class="muted">· ${((v / total) * 100).toFixed(0)}%</span></span></div>`).join("")}</div>` : '<div class="muted">No money received in this month yet.</div>'}</div></div></div>
     <div class="panel"><div class="hd"><h2>Needs your attention</h2><span class="muted">${o.watch.length ? o.watch.length + " item" + (o.watch.length === 1 ? "" : "s") : ""}</span></div>
       ${o.watch.length ? o.watch.map((w) => `<a class="attn ${w.level}" href="${esc(w.link || "#/dashboard")}"><i>${lvl[w.level] || "i"}</i><span>${esc(w.text)}</span><b>›</b></a>`).join("") : '<div class="bd"><span style="color:var(--accent)">✓</span> All clear. Nothing needs your attention right now.</div>'}</div>
+    ${o.jobs && o.jobs.length ? `<div class="panel"><div class="hd"><h2>Jobs in progress</h2><a href="#/projects">All jobs</a></div>${table([
+      { label: "Job", f: (j) => `<a href="#/projects/${j.id}">${esc(j.name)}</a>` }, { label: "Contract", m: 1, f: (j) => (j.contract ? money(j.contract) : "—") },
+      { label: "Billed", m: 1, f: (j) => money(j.billed) }, { label: "Collected", m: 1, f: (j) => money(j.collected) },
+      { label: "Costs", m: 1, f: (j) => `<span class="${j.budget && j.cost > j.budget ? "neg" : ""}">${money(j.cost)}</span>` }, { label: "Done", m: 1, f: (j) => (j.contract ? j.percent + "%" : "—") },
+    ], o.jobs, { href: (j) => `#/projects/${j.id}` })}</div>` : ""}
     <div class="grid" style="align-items:start">
       <div class="panel"><div class="hd"><h2>Who owes you</h2><span class="num">${money(o.ar_total)}${o.ar_overdue ? ` <span class="neg" style="font-size:13px">· ${USD.format(o.ar_overdue)} overdue</span>` : ""}</span></div><div class="bd owe-list">${owedRows(o.owed, "customers")}</div></div>
       <div class="panel"><div class="hd"><h2>Who you owe</h2><span class="num">${money(o.ap_total)}${o.ap_overdue ? ` <span class="neg" style="font-size:13px">· ${USD.format(o.ap_overdue)} overdue</span>` : ""}</span></div><div class="bd owe-list">${owedRows(o.owe, "vendors")}</div></div></div>

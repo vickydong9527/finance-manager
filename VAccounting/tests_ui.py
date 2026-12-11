@@ -121,6 +121,17 @@ try:
         pg.goto(f"{URL}/#/reports/sales-tax"); pg.click("[data-act=tax-pay]"); pg.fill(".overlay input[name=amount]", "25"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Payment recorded"); check("sales tax payment recorded", True)
         pg.goto(f"{URL}/#/reports/budget"); pg.click("[data-act=edit-budget]"); pg.locator("[data-acc]").first.fill("1000"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Budget saved"); check("budget saved", True)
         pg.goto(f"{URL}/#/projects"); pg.click("table tbody tr"); pg.wait_for_selector("text=Cost against budget"); pg.screenshot(path="shots/project.png", full_page=True); check("project detail with budget bar", True)
+        # construction job: contract -> payment step -> bill -> worker pay
+        pg.goto(f"{URL}/#/projects"); pg.click("[data-act=new-project]"); pg.fill(".overlay input[name=name]", "UI Deck Job"); pg.fill(".overlay input[name=contract]", "5000")
+        pg.select_option(".overlay select[name=customer_id]", index=1); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Project saved"); check("new job with contract", True)
+        pg.click("a:has-text('UI Deck Job')"); pg.wait_for_selector("text=Payment steps"); check("job page shows payment steps", True)
+        pg.click("[data-act=add-ms]"); pg.fill(".overlay input[name=label]", "Deposit"); pg.fill(".overlay input[name=amount]", "1500"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Step added")
+        pg.wait_for_selector("[data-act=bill-ms]"); check("payment step added", True)
+        pg.click("[data-act=add-progress]"); pg.fill(".overlay input[name=percent]", "40"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=40% complete"); pg.wait_for_selector("text=has not been billed"); check("progress shows unbilled work", True)
+        pg.click("[data-act=pay-worker]"); pg.fill(".overlay input[name=worker]", "UI Worker"); pg.fill(".overlay input[name=amount]", "200"); pg.select_option(".overlay select[name=method]", "cash"); pg.click(".overlay button[type=submit]")
+        pg.wait_for_selector("text=Payment recorded"); pg.wait_for_selector("td:has-text('UI Worker')"); pg.screenshot(path="shots/job.png", full_page=True); check("worker paid in cash recorded on the job", True)
+        pg.click("[data-act=bill-ms]"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Invoice created"); check("billing a step creates an invoice", True)
+        pg.goto(f"{URL}/#/dashboard"); pg.wait_for_selector("text=Jobs in progress"); check("owner home shows jobs", True)
         # cash: daily sales, drawer, deposit, count, reports
         for r, sel in [("cash", "table"), ("cash?tab=drawer", "text=Cash that should be in the drawer"), ("reports/receipts", "tr.k-grand"), ("reports/cash-control", "tr.k-grand")]:
             pg.goto(f"{URL}/#/{r}"); pg.wait_for_selector(sel, timeout=5000); check(f"page /{r}", True)

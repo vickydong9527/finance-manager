@@ -1,5 +1,5 @@
 """End-to-end API tests. Run: python3 tests_api.py   (starts its own server on a temp DB)"""
-import json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error, http.cookiejar
+import datetime as _dt, json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error, http.cookiejar
 
 PORT = 8765
 tmp = tempfile.mkdtemp()
@@ -22,6 +22,16 @@ class Client:
             return e.code, json.loads(e.read() or b"{}")
 
 fails = 0
+_T = _dt.date.today()
+def _m0(back):
+    y, m = _T.year, _T.month - back
+    while m < 1: y -= 1; m += 12
+    while m > 12: y += 1; m -= 12
+    return _dt.date(y, m, 1)
+_S = _m0(3); _N = _m0(-1)
+_W = (_T - _dt.timedelta(days=7)).isoformat()
+_D = (_T - _dt.timedelta(days=2)).isoformat()
+
 def check(name, cond, extra=""):
     global fails
     print(("PASS " if cond else "FAIL ") + name + (f"  {extra}" if not cond else ""))
@@ -227,12 +237,12 @@ try:
 
     # ---- recurring
     tmpl = {"customer_id": c2["id"], "tax_rate": 0, "items": [{"description": "Monthly retainer", "qty": 1, "unit_price": 500, "account_id": acc["4100"]}]}
-    s, r = a.call("POST", "/api/recurring", {"kind": "invoice", "frequency": "monthly", "start_date": "2026-09-01", "payload": dict(tmpl, customer_id=99999)}); check("recurring template is validated", s == 400, r)
-    s, rc = a.call("POST", "/api/recurring", {"kind": "invoice", "frequency": "monthly", "start_date": "2026-09-01", "payload": tmpl, "name": "Retainer"}); check("create recurring invoice", s == 200, rc)
-    s, ru = a.call("POST", "/api/recurring/run", {}); check("catches up missed periods (Sep, Oct, Nov)", s == 200 and ru["created"] == 3, ru)
+    s, r = a.call("POST", "/api/recurring", {"kind": "invoice", "frequency": "monthly", "start_date": _S.isoformat(), "payload": dict(tmpl, customer_id=99999)}); check("recurring template is validated", s == 400, r)
+    s, rc = a.call("POST", "/api/recurring", {"kind": "invoice", "frequency": "monthly", "start_date": _S.isoformat(), "payload": tmpl, "name": "Retainer"}); check("create recurring invoice", s == 200, rc)
+    s, ru = a.call("POST", "/api/recurring/run", {}); check("catches up missed periods (3 months back to now)", s == 200 and ru["created"] == 4, ru)
     s, ru = a.call("POST", "/api/recurring/run", {}); check("run is idempotent", ru["created"] == 0)
-    s, lst = a.call("GET", "/api/recurring"); check("next run is Dec 1", lst[0]["next_date"] == "2026-12-01" and lst[0]["runs"] == 3 and lst[0]["party"] == "Exempt Org" and lst[0]["total"] == 500.0, lst)
-    s, r = a.call("POST", "/api/recurring", {"kind": "bill", "frequency": "weekly", "start_date": "2026-11-16", "payload": {"vendor_id": v1["id"], "items": [{"description": "Cleaning", "amount": 25, "account_id": acc["6140"]}]}}); s, ru = a.call("POST", "/api/recurring/run", {}); check("recurring bill (weekly)", ru["created"] == 2, ru)
+    s, lst = a.call("GET", "/api/recurring"); check("next run is the 1st of next month", lst[0]["next_date"] == _N.isoformat() and lst[0]["runs"] == 4 and lst[0]["party"] == "Exempt Org" and lst[0]["total"] == 500.0, lst)
+    s, r = a.call("POST", "/api/recurring", {"kind": "bill", "frequency": "weekly", "start_date": _W, "payload": {"vendor_id": v1["id"], "items": [{"description": "Cleaning", "amount": 25, "account_id": acc["6140"]}]}}); s, ru = a.call("POST", "/api/recurring/run", {}); check("recurring bill (weekly)", ru["created"] == 2, ru)
     s, r = a.call("PUT", f"/api/recurring/{rc['id']}", {"active": False}); check("pause schedule", s == 200)
     s, r = a.call("DELETE", f"/api/recurring/{rc['id']}"); check("delete schedule", s == 200)
 
@@ -302,7 +312,7 @@ try:
     check("bank up by the deposit, drawer down by it", abs(chk_after - chk_before - 137.5) < 0.005 and abs(summ()["drawer"] - (drawer - 137.5)) < 0.005, (chk_before, chk_after))
     s, dp2 = a.call("POST", "/api/cash/deposits", {"date": "2026-11-20", "amount": 200, "fee": 6.1, "source": "undeposited", "account_id": chk}); check("card batch deposit net of processor fee", s == 200, dp2)
     chk_after2 = [x for x in a.call("GET", "/api/accounts")[1] if x["code"] == "1000"][0]["balance"]; check("bank got 193.90, fee booked", abs(chk_after2 - chk_after - 193.9) < 0.005)
-    dep = [x for x in summ()["deposits"] if x["id"] == dp1["id"]][0]; check("deposit starts as waiting for the statement", dep["status"] == "waiting", dep)
+    dep = [x for x in summ()["deposits"] if x["id"] == dp1["id"]][0]; check("deposit starts as waiting for the statement (or flagged missing once old)", dep["status"] in ("waiting", "missing"), dep)
     s, r = a.call("POST", f"/api/bank/{chk}/import", {"csv": "Date,Description,Amount\n11/20/2026,DEPOSIT SLIP 1042,137.50", "commit": True, "auto_match": True}); check("bank statement line imported and matched", r.get("matched") == 1, r)
     dep = [x for x in summ()["deposits"] if x["id"] == dp1["id"]][0]; check("deposit confirmed on the bank statement", dep["status"] == "confirmed", dep)
     expected = summ()["drawer"]
@@ -407,6 +417,44 @@ try:
     s, r = a.call("POST", f"/api/books/{b2['id']}/archive"); s, st = a.call("GET", "/api/status"); check("archive a book", s == 200 and all(b["id"] != b2["id"] for b in st["books"]), st["books"])
     s, r = a.call("POST", "/api/auth/logout"); s, r = a.call("GET", "/api/books"); check("books list needs sign-in", s == 401)
     s, r = a.call("POST", "/api/auth/login", {"email": "ann@x.com", "password": "password123"}); check("sign back in as Ann", s == 200 and len(r["books"]) >= 2, r)
+
+    # ---- construction jobs
+    s, jb = a.call("POST", "/api/projects", {"name": "Kitchen remodel", "customer_id": c2["id"], "contract": 10000, "budget": 6000, "retainage_pct": 10, "start_date": "2026-12-01", "end_date": "2027-02-01", "address": "12 Elm St"}); check("create job with contract", s == 200, jb)
+    s, r = a.call("POST", "/api/projects", {"name": "Bad dates", "start_date": "2027-02-01", "end_date": "2027-01-01"}); check("job end date before start rejected", s == 400, r)
+    s, r = a.call("POST", "/api/projects", {"name": "Bad ret", "retainage_pct": 90}); check("retainage above 50% rejected", s == 400, r)
+    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("job before any invoice: contract 10000, nothing billed, all to bill", jd["contract"] == 10000 and jd["billed"] == 0 and jd["to_bill"] == 10000 and jd["revenue"] == 0, jd)
+    check("contract alone does not touch the ledger (no revenue, no receivable)", jd["revenue"] == 0 and jd["owed_by_customer"] == 0)
+    s, m1 = a.call("POST", f"/api/projects/{jb['id']}/milestones", {"label": "Deposit 30%", "kind": "deposit", "amount": 3000, "due_date": "2026-12-01"}); check("add deposit step", s == 200, m1)
+    s, m2 = a.call("POST", f"/api/projects/{jb['id']}/milestones", {"label": "Rough-in done", "kind": "progress", "amount": 4000}); check("add progress step", s == 200)
+    s, m3 = a.call("POST", f"/api/projects/{jb['id']}/milestones", {"label": "Final", "kind": "final", "amount": 3000}); check("add final step", s == 200)
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/milestones", {"label": "x", "kind": "weird", "amount": 5}); check("bad step type rejected", s == 400)
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/milestones", {"label": "x", "amount": 0}); check("zero step rejected", s == 400)
+    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("schedule totals 10000", jd["scheduled_total"] == 10000 and len(jd["milestones"]) == 3 and jd["milestones"][0]["status"] == "overdue", jd["milestones"])
+    s, bl = a.call("POST", f"/api/milestones/{m1['id']}/bill", {}); check("bill the deposit makes an invoice on the job", s == 200 and bl["invoice_id"], bl)
+    s, r = a.call("POST", f"/api/milestones/{m1['id']}/bill", {}); check("cannot bill a step twice", s == 409)
+    s, r = a.call("DELETE", f"/api/milestones/{m1['id']}"); check("billed step cannot be deleted", s == 409)
+    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("after deposit: billed 3000, to bill 7000, owed 3000", jd["billed"] == 3000 and jd["to_bill"] == 7000 and jd["owed_by_customer"] == 3000 and jd["milestones"][0]["status"] == "billed", jd)
+    s, r = a.call("POST", f"/api/invoices/{bl['invoice_id']}/payments", {"date": "2026-12-02", "amount": 3000, "account_id": acc["1000"], "method": "Check"}); check("customer pays the deposit", s == 200, r)
+    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("deposit collected, step paid", jd["collected"] == 3000 and jd["owed_by_customer"] == 0 and jd["milestones"][0]["status"] == "paid", jd)
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/progress", {"percent": 120}); check("progress above 100 rejected", s == 400)
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/progress", {"date": "2026-12-08", "percent": 60, "note": "Cabinets in"}); check("record 60% complete", s == 200, r)
+    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("60% done = 6000 earned, 3000 not yet billed", jd["earned"] == 6000 and jd["unbilled_work"] == 3000 and jd["percent_complete"] == 60, jd)
+    s, ow = a.call("GET", "/api/owner"); check("owner home warns about unbilled work", any("Kitchen remodel" in w["text"] and "not been billed" in w["text"] for w in ow["watch"]), ow["watch"])
+    s, bl2 = a.call("POST", f"/api/milestones/{m2['id']}/bill", {"issue_date": "2026-12-09"}); check("bill the progress step", s == 200)
+    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("unbilled work cleared after billing progress", jd["billed"] == 7000 and jd["unbilled_work"] == 0 and jd["retainage_held"] == 700 and jd["owed_by_customer"] == 4000, jd)
+    # worker pay
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/labor", {"worker": "Mike", "amount": 800, "method": "barter"}); check("bad pay method rejected", s == 400)
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/labor", {"amount": 800, "method": "check"}); check("worker name required", s == 400)
+    s, w1 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-05", "worker": "Mike", "amount": 800, "method": "check"}); check("pay worker by check for this job", s == 200, w1)
+    s, w2 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-06", "worker": "Carlos", "amount": 150, "method": "cash"}); check("pay worker in cash for this job", s == 200, w2)
+    s, w3 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-07", "worker": "Dan", "amount": 300, "method": "transfer"}); check("pay worker by transfer", s == 200, w3)
+    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("labor counts as the job's cost, with methods listed", jd["labor_cost"] == 1250 and jd["cost"] == 1250 and len(jd["labor"]) == 3 and {x["pay_method"] for x in jd["labor"]} == {"check", "cash", "transfer"}, jd)
+    check("estimated profit = contract - cost so far", jd["est_profit"] == 8750, jd["est_profit"])
+    s, ow = a.call("GET", "/api/owner"); check("owner home lists the job", any(j["name"] == "Kitchen remodel" and j["cost"] == 1250 for j in ow["jobs"]), ow["jobs"])
+    s, tbj = a.call("GET", "/api/reports/trial-balance?end=2026-12-31"); check("TB balanced after job flows", tbj["balanced"])
+    s, r = a.call("POST", f"/api/expenses/{w1['id']}/void", {}); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("voiding a worker payment removes it from job cost", jd["labor_cost"] == 450, jd)
+    s, pgs = a.call("GET", f"/api/projects/{jb['id']}"); pid_ = pgs["progress"][0]["id"]; s, r = a.call("DELETE", f"/api/progress/{pid_}"); check("delete a progress entry", s == 200)
+    s, r = a.call("DELETE", f"/api/projects/{jb['id']}"); check("job with history cannot be deleted", s == 409)
 
     # login throttle
     bad = Client()

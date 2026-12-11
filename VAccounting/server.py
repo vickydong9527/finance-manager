@@ -127,6 +127,11 @@ CREATE TABLE IF NOT EXISTS stock_moves(
 CREATE TABLE IF NOT EXISTS projects(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, customer_id INTEGER REFERENCES contacts(id), status TEXT NOT NULL DEFAULT 'active',
   budget INTEGER NOT NULL DEFAULT 0, notes TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS job_milestones(
+  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), label TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'progress',
+  amount INTEGER NOT NULL, due_date TEXT, invoice_id INTEGER, sort INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS job_progress(
+  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), date TEXT NOT NULL, percent REAL NOT NULL, note TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recurring(
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('invoice','bill')), name TEXT, frequency TEXT NOT NULL,
   start_date TEXT NOT NULL, next_date TEXT NOT NULL, end_date TEXT, runs INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
@@ -273,7 +278,9 @@ def migrate(db):
         db.execute("ALTER TABLE journal_lines ADD COLUMN recon_id INTEGER")
     for tbl, col, ddl in [("invoice_items", "item_id", "INTEGER"), ("bill_items", "item_id", "INTEGER"), ("bill_items", "qty", "REAL"),
                           ("invoices", "project_id", "INTEGER"), ("bills", "project_id", "INTEGER"), ("expenses", "project_id", "INTEGER"),
-                          ("contacts", "tax_rate_id", "INTEGER"), ("company", "kind", "TEXT NOT NULL DEFAULT 'business'")]:
+                          ("contacts", "tax_rate_id", "INTEGER"),
+                          ("projects", "contract", "INTEGER NOT NULL DEFAULT 0"), ("projects", "start_date", "TEXT"), ("projects", "end_date", "TEXT"),
+                          ("projects", "retainage_pct", "REAL NOT NULL DEFAULT 0"), ("projects", "address", "TEXT"), ("expenses", "pay_method", "TEXT"), ("company", "kind", "TEXT NOT NULL DEFAULT 'business'")]:
         if col not in {r[1] for r in db.execute(f"PRAGMA table_info({tbl})")}:
             db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
     co = db.execute("SELECT kind FROM company").fetchone()
@@ -2376,18 +2383,31 @@ def r_item_moves(c):
 # ---- projects (job costing)
 
 def project_stats(db, pid):
+    pr = db.execute("SELECT contract, retainage_pct, status FROM projects WHERE id=?", (pid,)).fetchone()
     rev = db.execute("SELECT COALESCE(SUM(subtotal),0) FROM invoices WHERE project_id=? AND voided=0", (pid,)).fetchone()[0]
+    paid = db.execute("SELECT COALESCE(SUM(paid),0) FROM invoices WHERE project_id=? AND voided=0", (pid,)).fetchone()[0]
+    due = db.execute("SELECT COALESCE(SUM(total-paid),0) FROM invoices WHERE project_id=? AND voided=0", (pid,)).fetchone()[0]
     cogs = db.execute("SELECT COALESCE(SUM(-m.value),0) FROM stock_moves m JOIN invoices i ON m.source='invoice' AND i.id=m.source_id WHERE i.project_id=? AND m.reversed=0", (pid,)).fetchone()[0]
     bills = db.execute("SELECT COALESCE(SUM(bi.amount),0) FROM bill_items bi JOIN bills b ON b.id=bi.bill_id JOIN accounts a ON a.id=bi.account_id WHERE b.project_id=? AND b.voided=0 AND a.type='expense'", (pid,)).fetchone()[0]
     exp = db.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE project_id=? AND voided=0", (pid,)).fetchone()[0]
+    labor = db.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE project_id=? AND voided=0 AND pay_method IS NOT NULL", (pid,)).fetchone()[0]
     cost = cogs + bills + exp
-    return {"revenue": D(rev), "cogs": D(cogs), "bills_cost": D(bills), "expenses_cost": D(exp), "cost": D(cost), "profit": D(rev - cost),
-            "margin": round((rev - cost) * 100 / rev, 1) if rev else None}
+    contract = pr["contract"] if pr else 0
+    pg = db.execute("SELECT percent FROM job_progress WHERE project_id=? ORDER BY date DESC, id DESC LIMIT 1", (pid,)).fetchone()
+    pct = pg["percent"] if pg else 0.0
+    earned = round(contract * pct / 100)
+    held = round(rev * (pr["retainage_pct"] if pr else 0) / 100) if pr and pr["status"] != "completed" else 0
+    return {"revenue": D(rev), "cogs": D(cogs), "bills_cost": D(bills), "expenses_cost": D(exp), "labor_cost": D(labor), "cost": D(cost), "profit": D(rev - cost),
+            "margin": round((rev - cost) * 100 / rev, 1) if rev else None,
+            "contract": D(contract), "billed": D(rev), "collected": D(paid), "owed_by_customer": D(due), "to_bill": D(max(0, contract - rev)),
+            "percent_complete": pct, "earned": D(earned), "unbilled_work": D(max(0, earned - rev)), "retainage_held": D(min(held, due if due > 0 else held)),
+            "est_profit": D(contract - cost) if contract else None}
 
 
 def project_out(db, r):
     d = dict(r)
     d["budget"] = D(r["budget"])
+    d["contract"] = D(r["contract"])
     d.update(project_stats(db, r["id"]))
     d["customer_name"] = (db.execute("SELECT name FROM contacts WHERE id=?", (r["customer_id"],)).fetchone() or {"name": None})["name"] if r["customer_id"] else None
     return d
@@ -2406,13 +2426,24 @@ def project_fields(db, b):
     st = b.get("status") or "active"
     if st not in ("active", "completed"):
         raise ApiError(400, "Invalid status")
-    return name, cid, st, to_cents(b.get("budget") or 0, "Budget"), text(b, "notes", 1000)
+    sd = pdate(b["start_date"], "Start date") if b.get("start_date") else None
+    ed = pdate(b["end_date"], "End date") if b.get("end_date") else None
+    if sd and ed and ed < sd:
+        raise ApiError(400, "End date is before the start date")
+    try:
+        ret = float(b.get("retainage_pct") or 0)
+    except (TypeError, ValueError):
+        raise ApiError(400, "Retainage must be a number")
+    if not 0 <= ret <= 50:
+        raise ApiError(400, "Retainage must be between 0 and 50 percent")
+    return (name, cid, st, to_cents(b.get("budget") or 0, "Budget"), text(b, "notes", 1000),
+            to_cents(b.get("contract") or 0, "Contract amount"), sd, ed, ret, text(b, "address", 200))
 
 
 @route("POST", "/api/projects", "write")
 def r_project_new(c):
     f = project_fields(c.db, c.body)
-    cur = c.db.execute("INSERT INTO projects(name,customer_id,status,budget,notes,created_at) VALUES(?,?,?,?,?,?)", f + (now(),))
+    cur = c.db.execute("INSERT INTO projects(name,customer_id,status,budget,notes,contract,start_date,end_date,retainage_pct,address,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", f + (now(),))
     audit(c.db, c.user, "project_create", "project", cur.lastrowid, f[0])
     return {"id": cur.lastrowid}
 
@@ -2422,14 +2453,14 @@ def r_project_upd(c):
     if not c.db.execute("SELECT 1 FROM projects WHERE id=?", (c.p["id"],)).fetchone():
         raise ApiError(404, "Project not found")
     f = project_fields(c.db, c.body)
-    c.db.execute("UPDATE projects SET name=?,customer_id=?,status=?,budget=?,notes=? WHERE id=?", f + (c.p["id"],))
+    c.db.execute("UPDATE projects SET name=?,customer_id=?,status=?,budget=?,notes=?,contract=?,start_date=?,end_date=?,retainage_pct=?,address=? WHERE id=?", f + (c.p["id"],))
     return {"ok": True}
 
 
 @route("DELETE", "/api/projects/:id", "write")
 def r_project_del(c):
     pid = int(c.p["id"])
-    if c.db.execute("SELECT (SELECT COUNT(*) FROM invoices WHERE project_id=?)+(SELECT COUNT(*) FROM bills WHERE project_id=?)+(SELECT COUNT(*) FROM expenses WHERE project_id=?)", (pid, pid, pid)).fetchone()[0]:
+    if c.db.execute("SELECT (SELECT COUNT(*) FROM invoices WHERE project_id=?)+(SELECT COUNT(*) FROM bills WHERE project_id=?)+(SELECT COUNT(*) FROM expenses WHERE project_id=?)+(SELECT COUNT(*) FROM job_milestones WHERE project_id=?)+(SELECT COUNT(*) FROM job_progress WHERE project_id=?)", (pid,) * 5).fetchone()[0]:
         raise ApiError(409, "This project has transactions. Mark it completed instead of deleting it.")
     c.db.execute("DELETE FROM projects WHERE id=?", (pid,))
     return {"ok": True}
@@ -2448,7 +2479,131 @@ def r_project_get(c):
     for e in ex:
         e["amount"] = D(e["amount"])
     d["expenses"] = ex
+    d["labor"] = [e for e in ex if e["pay_method"]]
+    ms = rows(c.db.execute("SELECT m.*, i.number AS invoice_no, i.total AS inv_total, i.paid AS inv_paid, i.voided AS inv_void FROM job_milestones m LEFT JOIN invoices i ON i.id=m.invoice_id WHERE m.project_id=? ORDER BY m.sort, m.id", (r["id"],)))
+    for m in ms:
+        m["amount"] = D(m["amount"])
+        voided = m.pop("inv_void")
+        if m["invoice_id"] and voided:
+            m["invoice_id"] = m["invoice_no"] = None
+        m["billed"] = bool(m["invoice_id"])
+        m["paid"] = D(m.pop("inv_paid") or 0) if m["billed"] else 0
+        m["inv_total"] = D(m["inv_total"] or 0) if m["billed"] else 0
+        m["status"] = "paid" if m["billed"] and m["paid"] >= m["inv_total"] > 0 else ("billed" if m["billed"] else ("overdue" if m["due_date"] and m["due_date"] < t else "planned"))
+    d["milestones"] = ms
+    d["scheduled_total"] = round(sum(m["amount"] for m in ms), 2)
+    d["progress"] = rows(c.db.execute("SELECT * FROM job_progress WHERE project_id=? ORDER BY date DESC, id DESC", (r["id"],)))
     return d
+
+
+# ---- jobs: payment schedule (deposit / progress / final), work-done tracking, per-job worker pay
+
+MS_KINDS = ("deposit", "progress", "final", "retainage")
+
+
+def job_row(db, pid):
+    r = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    if not r:
+        raise ApiError(404, "Job not found")
+    return r
+
+
+@route("POST", "/api/projects/:id/milestones", "write")
+def r_ms_new(c):
+    job_row(c.db, c.p["id"])
+    kind = c.body.get("kind") or "progress"
+    if kind not in MS_KINDS:
+        raise ApiError(400, "Invalid payment type")
+    amt = to_cents(need(c.body, "amount", "Amount"))
+    if amt <= 0:
+        raise ApiError(400, "Amount must be greater than zero")
+    due = pdate(c.body["due_date"], "Due date") if c.body.get("due_date") else None
+    label = (text(c.body, "label", 120) or kind.title())
+    n = c.db.execute("SELECT COALESCE(MAX(sort),0)+1 FROM job_milestones WHERE project_id=?", (c.p["id"],)).fetchone()[0]
+    cur = c.db.execute("INSERT INTO job_milestones(project_id,label,kind,amount,due_date,sort,created_at) VALUES(?,?,?,?,?,?,?)", (c.p["id"], label, kind, amt, due, n, now()))
+    audit(c.db, c.user, "milestone_create", "project", int(c.p["id"]), label)
+    return {"id": cur.lastrowid}
+
+
+@route("DELETE", "/api/milestones/:id", "write")
+def r_ms_del(c):
+    m = c.db.execute("SELECT m.*, i.voided AS iv FROM job_milestones m LEFT JOIN invoices i ON i.id=m.invoice_id WHERE m.id=?", (c.p["id"],)).fetchone()
+    if not m:
+        raise ApiError(404, "Payment step not found")
+    if m["invoice_id"] and not m["iv"]:
+        raise ApiError(409, "This step is already billed. Void the invoice first.")
+    c.db.execute("DELETE FROM job_milestones WHERE id=?", (m["id"],))
+    return {"ok": True}
+
+
+@route("POST", "/api/milestones/:id/bill", "write")
+def r_ms_bill(c):
+    m = c.db.execute("SELECT m.*, i.voided AS iv FROM job_milestones m LEFT JOIN invoices i ON i.id=m.invoice_id WHERE m.id=?", (c.p["id"],)).fetchone()
+    if not m:
+        raise ApiError(404, "Payment step not found")
+    if m["invoice_id"] and not m["iv"]:
+        raise ApiError(409, "This step is already billed")
+    job = job_row(c.db, m["project_id"])
+    if not job["customer_id"]:
+        raise ApiError(400, "Pick a customer on the job first")
+    acc = c.db.execute("SELECT id FROM accounts WHERE type='revenue' AND active=1 ORDER BY (code='4100') DESC, code LIMIT 1").fetchone()
+    body = {"customer_id": job["customer_id"], "issue_date": c.body.get("issue_date") or today_s(), "tax_rate": c.body.get("tax_rate") or 0, "project_id": job["id"],
+            "notes": f"{job['name']} — {m['label']}", "items": [{"description": f"{job['name']} — {m['label']}", "qty": 1, "unit_price": D(m["amount"]), "account_id": acc["id"]}]}
+    iid = create_invoice(c.db, body, c.user["id"])
+    c.db.execute("UPDATE job_milestones SET invoice_id=? WHERE id=?", (iid, m["id"]))
+    audit(c.db, c.user, "milestone_bill", "invoice", iid, m["label"])
+    return {"invoice_id": iid}
+
+
+@route("POST", "/api/projects/:id/progress", "write")
+def r_progress(c):
+    job_row(c.db, c.p["id"])
+    try:
+        pc = float(need(c.body, "percent", "Percent complete"))
+    except (TypeError, ValueError):
+        raise ApiError(400, "Percent must be a number")
+    if not 0 <= pc <= 100:
+        raise ApiError(400, "Percent must be between 0 and 100")
+    d = pdate(c.body.get("date") or today_s())
+    cur = c.db.execute("INSERT INTO job_progress(project_id,date,percent,note,created_at) VALUES(?,?,?,?,?)", (c.p["id"], d, pc, text(c.body, "note", 300), now()))
+    return {"id": cur.lastrowid}
+
+
+@route("DELETE", "/api/progress/:id", "write")
+def r_progress_del(c):
+    c.db.execute("DELETE FROM job_progress WHERE id=?", (c.p["id"],))
+    return {"ok": True}
+
+
+PAY_METHODS = ("check", "transfer", "cash")
+
+
+@route("POST", "/api/projects/:id/labor", "write")
+def r_labor(c):
+    """Pay a worker for this job (check, transfer, cash). Booked as the job's wage cost."""
+    job_row(c.db, c.p["id"])
+    method = c.body.get("method") or "check"
+    if method not in PAY_METHODS:
+        raise ApiError(400, "Pay by check, transfer or cash")
+    worker = need(c.body, "worker", "Worker name")
+    wages = code_account(c.db, "6055", "Job Labor Wages", "expense", "opex")
+    pay_id = c.body.get("pay_account_id")
+    if method == "cash":
+        r = c.db.execute("SELECT id FROM accounts WHERE subtype='cash' AND active=1 ORDER BY code LIMIT 1").fetchone()
+        if not r:
+            raise ApiError(400, "No cash-on-hand account")
+        pay_id = r["id"]
+    elif not pay_id:
+        r = c.db.execute("SELECT id FROM accounts WHERE subtype='bank' AND active=1 ORDER BY code LIMIT 1").fetchone()
+        if not r:
+            raise ApiError(400, "No bank account")
+        pay_id = r["id"]
+    body = {"date": c.body.get("date") or today_s(), "amount": need(c.body, "amount", "Amount"), "payee": worker, "account_id": wages, "pay_account_id": pay_id,
+            "reference": method.title(), "memo": text(c.body, "memo", 300) or "Paid for this job", "project_id": job_row(c.db, c.p["id"])["id"]}
+    eid = create_expense(c.db, body, c.user["id"])
+    c.db.execute("UPDATE expenses SET pay_method=? WHERE id=?", (method, eid))
+    audit(c.db, c.user, "job_pay", "expense", eid, worker)
+    return {"id": eid}
 
 
 # ---- cost reports
@@ -3534,6 +3689,18 @@ def r_owner(c):
     tax_owed = balance_of(db, "salestax")
     if tax_owed > 0:
         add("info", f"You are holding ${D(tax_owed):,.2f} of sales tax that belongs to the state.", "#/reports/sales-tax")
+    jobs = []
+    for r in db.execute("SELECT * FROM projects WHERE status='active' AND (contract>0 OR budget>0 OR id IN (SELECT project_id FROM invoices WHERE project_id IS NOT NULL)) ORDER BY name COLLATE NOCASE LIMIT 12").fetchall():
+        st = project_stats(db, r["id"])
+        jobs.append({"id": r["id"], "name": r["name"], "contract": st["contract"], "billed": st["billed"], "collected": st["collected"], "owed": st["owed_by_customer"],
+                     "cost": st["cost"], "budget": D(r["budget"]), "unbilled": st["unbilled_work"], "percent": st["percent_complete"], "est_profit": st["est_profit"]})
+        if r["budget"] and st["cost"] * 100 > r["budget"] * 100 * 1.0 and D(r["budget"]) < st["cost"]:
+            add("warn", f"Job \"{r['name']}\": costs ${st['cost']:,.2f} are over the ${D(r['budget']):,.2f} budget.", f"#/projects/{r['id']}")
+        if st["unbilled_work"] > 0:
+            add("info", f"Job \"{r['name']}\": about ${st['unbilled_work']:,.2f} of finished work has not been billed yet.", f"#/projects/{r['id']}")
+    ovd = db.execute("SELECT p.name, p.id, m.label FROM job_milestones m JOIN projects p ON p.id=m.project_id WHERE m.invoice_id IS NULL AND m.due_date IS NOT NULL AND m.due_date<? AND p.status='active' LIMIT 5", (today_str,)).fetchall()
+    for r in ovd:
+        add("info", f"Job \"{r['name']}\": \"{r['label']}\" was due to be billed and has not been.", f"#/projects/{r['id']}")
     # six-month trend
     series = []
     for i in range(5, -1, -1):
@@ -3549,7 +3716,7 @@ def r_owner(c):
         "tiles": {k: D(cur[k]) for k in ("received", "revenue", "spending", "labor", "profit")}, "methods": {k: D(v) for k, v in cur["methods"].items()},
         "metrics": metrics, "cash": {"bank": D(bank), "drawer": D(drawer), "undeposited": D(undep), "total": D(bank + drawer)},
         "owed": owed, "owe": owe, "ar_total": D(ar[0]), "ar_overdue": D(ar[1]), "ap_total": D(ap[0]), "ap_overdue": D(ap[1]),
-        "watch": watch, "series": series, "activity": activity,
+        "watch": watch, "series": series, "activity": activity, "jobs": jobs,
     }
 
 

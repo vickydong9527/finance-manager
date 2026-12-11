@@ -70,9 +70,12 @@ ACT["item-history"] = async (el) => {
 // ---------------------------------------------------------------- projects
 function projectModal(p) {
   modal({
-    title: p ? `Edit ${p.name}` : "New project",
+    title: p ? `Edit ${p.name}` : "New job / project",
     body: `<div class="grid">${F("Project name", "name", p ? p.name : "", "required")}${FS("Customer (optional)", "customer_id", opts(S.customers.filter((c) => c.active || (p && c.id === p.customer_id)), "id", "name", p ? p.customer_id : "", "— none —"))}
       ${F("Budget for costs", "budget", p && p.budget ? p.budget : "", 'step="0.01" min="0" placeholder="0.00"', "number")}${FS("Status", "status", ["active", "completed"].map((x) => `<option value="${x}" ${p && p.status === x ? "selected" : ""}>${x[0].toUpperCase() + x.slice(1)}</option>`).join(""))}
+      ${F("Contract amount (what the customer agreed to pay)", "contract", p && p.contract ? p.contract : "", 'step="0.01" min="0" placeholder="0.00"', "number")}${F("Retainage held back by customer (%)", "retainage_pct", p && p.retainage_pct ? p.retainage_pct : "", 'step="any" min="0" max="50" placeholder="0"', "number")}
+      ${F("Start date", "start_date", p ? p.start_date || "" : "", "", "date")}${F("Expected finish", "end_date", p ? p.end_date || "" : "", "", "date")}
+      <div class="span2">${F("Job site / address", "address", p ? p.address || "" : "")}</div>
       <div class="span2"><label class="f"><span>Notes</span><textarea name="notes">${esc(p ? p.notes : "")}</textarea></label></div></div>`,
     onSubmit: async (f, d) => { p ? await api("PUT", `/projects/${p.id}`, d) : await api("POST", "/projects", d); closeModal(); toast("Project saved"); await loadRefs(); route(); },
   });
@@ -86,10 +89,10 @@ ACT["del-project"] = async (el) => {
 const marginTxt = (m) => (m === null || m === undefined ? "—" : `${m}%`);
 page(/^\/projects$/, async () => {
   const list = await api("GET", "/projects"); S.projects = list;
-  return pageTop("Projects", "Tag invoices, bills and expenses to a project to see what each job really earns.", can.write() ? '<button class="btn primary" data-act="new-project">New project</button>' : "") +
+  return pageTop("Jobs & projects", "Set up a job when you get an order: contract, payment steps, costs and what is left to collect. Tag invoices, bills and expenses to it.", can.write() ? '<button class="btn primary" data-act="new-project">New project</button>' : "") +
     `<div class="panel">${table([
       { label: "Project", f: (p) => `<a href="#/projects/${p.id}">${esc(p.name)}</a>` }, { label: "Customer", f: (p) => esc(p.customer_name || "") }, { label: "Status", f: (p) => `<span class="badge ${p.status === "active" ? "open" : "paid"}">${p.status}</span>` },
-      { label: "Revenue", m: 1, f: (p) => money(p.revenue) }, { label: "Cost", m: 1, f: (p) => money(p.cost) }, { label: "Profit", m: 1, f: (p) => money(p.profit) }, { label: "Margin", m: 1, f: (p) => marginTxt(p.margin) },
+      { label: "Contract", m: 1, f: (p) => (p.contract ? money(p.contract) : "—") }, { label: "Done", m: 1, f: (p) => (p.contract ? p.percent_complete + "%" : "—") }, { label: "Billed", m: 1, f: (p) => money(p.revenue) }, { label: "Cost", m: 1, f: (p) => money(p.cost) }, { label: "Profit", m: 1, f: (p) => money(p.profit) }, { label: "Margin", m: 1, f: (p) => marginTxt(p.margin) },
     ], list, { href: (p) => `#/projects/${p.id}`, empty: "No projects yet. Create one, then pick it on invoices, bills and expenses." })}</div>`;
 });
 page(/^\/projects\/(\d+)$/, async (m) => {
@@ -100,9 +103,68 @@ page(/^\/projects\/(\d+)$/, async (m) => {
     `<div class="grid c4" style="margin-bottom:18px"><div class="panel kpi"><div class="t">Revenue</div><div class="v">${USD.format(p.revenue)}</div></div><div class="panel kpi"><div class="t">Cost</div><div class="v">${USD.format(p.cost)}</div><div class="s">${moneyTxt(p.cogs)} product · ${moneyTxt(p.bills_cost)} bills · ${moneyTxt(p.expenses_cost)} expenses</div></div>
       <div class="panel kpi"><div class="t">Profit</div><div class="v ${p.profit < 0 ? "neg" : ""}">${USD.format(p.profit)}</div></div><div class="panel kpi"><div class="t">Margin</div><div class="v">${marginTxt(p.margin)}</div></div></div>
     ${p.budget ? `<div class="panel" style="margin-bottom:18px"><div class="bd"><div class="row spread"><strong>Cost against budget</strong><span class="num ${p.cost > p.budget ? "neg" : ""}">${moneyTxt(p.cost)} of ${moneyTxt(p.budget)}</span></div><div class="bar-row" style="padding-bottom:0"><div class="track"><b style="width:${used}%;${p.cost > p.budget ? "background:var(--neg)" : ""}"></b></div></div></div></div>` : ""}
+    ${p.contract ? jobPanel(p) : (can.write() ? '<div class="panel" style="margin-bottom:18px"><div class="bd muted">No contract amount yet. Edit the job and enter what the customer agreed to pay to track payment steps and unbilled work.</div></div>' : "")}
+    ${laborPanel(p)}
     ${p.notes ? `<p style="white-space:pre-wrap">${esc(p.notes)}</p>` : ""}
     <div class="stack"><div class="panel"><div class="hd"><h2>Invoices</h2></div>${table([{ label: "Number", f: (d) => `<a href="#/invoices/${d.id}">${esc(d.number)}</a>` }, { label: "Date", f: (d) => fmtDate(d.issue_date) }, { label: "Total", m: 1, f: (d) => money(d.total) }, { label: "Status", f: (d) => badge(d.status) }], p.invoices, { empty: "No invoices on this project." })}</div>
       <div class="panel"><div class="hd"><h2>Bills</h2></div>${table([{ label: "Number", f: (d) => `<a href="#/bills/${d.id}">${esc(d.number)}</a>` }, { label: "Vendor", f: (d) => esc(d.vendor_name) }, { label: "Date", f: (d) => fmtDate(d.bill_date) }, { label: "Total", m: 1, f: (d) => money(d.total) }, { label: "Status", f: (d) => badge(d.status) }], p.bills, { empty: "No bills on this project." })}</div>
       <div class="panel"><div class="hd"><h2>Expenses</h2></div>${table([{ label: "Date", f: (e) => fmtDate(e.date) }, { label: "Payee", f: (e) => esc(e.payee_name) }, { label: "Category", f: (e) => esc(e.category) }, { label: "Amount", m: 1, f: (e) => (e.voided ? `<s class="muted">${moneyTxt(e.amount)}</s>` : money(e.amount)) }], p.expenses, { empty: "No expenses on this project." })}</div></div>
     ${await attachPanel("project", p.id)}`;
 });
+
+// ---------------------------------------------------------------- jobs: contract, payment steps, progress, worker pay
+const MS_LABEL = { deposit: "Deposit", progress: "Progress payment", final: "Final payment", retainage: "Retainage release" };
+const MS_BADGE = { planned: "open", overdue: "overdue", billed: "partial", paid: "paid" };
+function jobPanel(p) {
+  const w = can.write();
+  return `<div class="grid c4" style="margin-bottom:18px">
+    <div class="panel kpi"><div class="t">Contract</div><div class="v">${USD.format(p.contract)}</div><div class="s">${p.start_date ? fmtDate(p.start_date) : "no start date"}${p.end_date ? " → " + fmtDate(p.end_date) : ""}</div></div>
+    <div class="panel kpi"><div class="t">Billed so far</div><div class="v">${USD.format(p.billed)}</div><div class="s">${USD.format(p.to_bill)} still to bill</div></div>
+    <div class="panel kpi"><div class="t">Collected</div><div class="v">${USD.format(p.collected)}</div><div class="s">${p.owed_by_customer ? USD.format(p.owed_by_customer) + " billed but unpaid" : "nothing outstanding"}${p.retainage_held ? ` · ${USD.format(p.retainage_held)} retainage held` : ""}</div></div>
+    <div class="panel kpi"><div class="t">Expected profit</div><div class="v ${p.est_profit < 0 ? "neg" : ""}">${USD.format(p.est_profit)}</div><div class="s">contract minus costs so far</div></div></div>
+  <div class="grid" style="margin-bottom:18px;align-items:start">
+    <div class="panel"><div class="hd"><h2>Payment steps</h2>${w ? '<button class="btn sm" data-act="add-ms" data-id="' + p.id + '">Add step</button>' : ""}</div>${table([
+      { label: "Step", f: (m) => `${esc(m.label)}${m.label.toLowerCase() === MS_LABEL[m.kind].toLowerCase() || m.label.toLowerCase() === m.kind ? "" : ` <span class="muted">${MS_LABEL[m.kind]}</span>`}${m.due_date ? `<div class="muted" style="font-size:12px">due ${fmtDate(m.due_date)}</div>` : ""}` },
+      { label: "Amount", m: 1, f: (m) => money(m.amount) },
+      { label: "Status", f: (m) => `<span class="badge ${MS_BADGE[m.status]}">${m.status === "planned" ? "not billed" : m.status}</span>${m.invoice_id ? ` <a href="#/invoices/${m.invoice_id}">${esc(m.invoice_no)}</a>` : ""}` },
+      { label: "", f: (m) => (w ? (m.billed ? "" : `<button class="btn sm primary" data-act="bill-ms" data-id="${m.id}">Bill now</button> <button class="btn sm" data-act="del-ms" data-id="${m.id}">Remove</button>`) : "") },
+    ], p.milestones, { empty: "No payment steps yet. Add the deposit, progress payments and final payment." })}
+    ${p.milestones.length ? `<div class="bd muted" style="font-size:13px">Scheduled ${USD.format(p.scheduled_total)} of ${USD.format(p.contract)}${Math.abs(p.scheduled_total - p.contract) > 0.005 ? " — the steps do not add up to the contract yet." : "."} Nothing is booked as income until you bill a step.</div>` : ""}</div>
+    <div class="panel"><div class="hd"><h2>Work done</h2>${w ? '<button class="btn sm" data-act="add-progress" data-id="' + p.id + '">Update progress</button>' : ""}</div>
+      <div class="bd"><div class="row spread"><strong>${p.percent_complete}% complete</strong><span class="num">${moneyTxt(p.earned)} earned</span></div>
+      <div class="bar-row"><div class="track"><b style="width:${Math.min(100, p.percent_complete)}%"></b></div></div>
+      ${p.unbilled_work > 0 ? `<div class="attn warn" style="display:flex"><i>!</i><span>About ${USD.format(p.unbilled_work)} of finished work has not been billed. Bill the next step.</span></div>` : '<div class="muted">Everything finished so far has been billed.</div>'}
+      <p class="muted" style="font-size:12px;margin:8px 0 0">Progress is for your tracking. It does not change the books until you create an invoice.</p></div>
+      ${p.progress.length ? `<div class="ruled" style="padding:0 16px 12px">${p.progress.slice(0, 5).map((g) => `<div><span>${fmtDate(g.date)} · ${g.percent}%${g.note ? " · " + esc(g.note) : ""}</span>${w ? `<button class="btn sm" data-act="del-progress" data-id="${g.id}">×</button>` : ""}</div>`).join("")}</div>` : ""}</div></div>`;
+}
+function laborPanel(p) {
+  return `<div class="panel" style="margin-bottom:18px"><div class="hd"><h2>Paid to workers on this job</h2><span class="row"><span class="num">${moneyTxt(p.labor_cost)}</span>${can.write() ? `<button class="btn sm" data-act="pay-worker" data-id="${p.id}">Pay a worker</button>` : ""}</span></div>${table([
+    { label: "Date", f: (e) => fmtDate(e.date) }, { label: "Worker", f: (e) => esc(e.payee_name) }, { label: "How paid", f: (e) => esc(e.pay_method) },
+    { label: "Amount", m: 1, f: (e) => (e.voided ? `<s>${money(e.amount)}</s>` : money(e.amount)) }], p.labor, { empty: "No worker payments yet. Pay by check, transfer or cash; it counts as this job's cost and as wages." })}</div>`;
+}
+ACT["add-ms"] = (el) => modal({
+  title: "Add a payment step", body: `<div class="grid">${F("Name", "label", "", 'placeholder="e.g. Deposit 30%"')}${FS("Type", "kind", Object.entries(MS_LABEL).map(([k, l]) => `<option value="${k}">${l}</option>`).join(""))}
+    ${F("Amount", "amount", "", 'required step="0.01" min="0.01"', "number")}${F("Bill by (optional)", "due_date", "", "", "date")}</div>`,
+  onSubmit: async (f, d) => { await api("POST", `/projects/${el.dataset.id}/milestones`, d); closeModal(); toast("Step added"); route(); },
+});
+ACT["bill-ms"] = async (el) => {
+  if (!(await confirmBox("Bill this step", "This creates an invoice for the customer and books the income. Continue?", "Create invoice"))) return;
+  const r = await api("POST", `/milestones/${el.dataset.id}/bill`, {}); toast("Invoice created"); location.hash = `#/invoices/${r.invoice_id}`;
+};
+ACT["del-ms"] = async (el) => { await api("DELETE", `/milestones/${el.dataset.id}`); route(); };
+ACT["add-progress"] = (el) => modal({
+  title: "Update work done", body: `<div class="grid">${F("Date", "date", today(), "required", "date")}${F("Percent complete (total so far)", "percent", "", 'required min="0" max="100" step="any"', "number")}<div class="span2">${F("Note", "note", "", 'placeholder="e.g. Cabinets installed"')}</div></div>`,
+  onSubmit: async (f, d) => { await api("POST", `/projects/${el.dataset.id}/progress`, d); closeModal(); toast("Progress saved"); route(); },
+});
+ACT["del-progress"] = async (el) => { await api("DELETE", `/progress/${el.dataset.id}`); route(); };
+ACT["pay-worker"] = (el) => {
+  const banks = S.accounts.filter((a) => a.subtype === "bank" && a.active);
+  modal({
+    title: "Pay a worker for this job", submit: "Record payment",
+    body: `<div class="grid">${F("Worker", "worker", "", "required")}${F("Amount", "amount", "", 'required step="0.01" min="0.01"', "number")}${F("Date", "date", today(), "required", "date")}
+      ${FS("How paid", "method", '<option value="check">Check</option><option value="transfer">Bank transfer</option><option value="cash">Cash (from the drawer)</option>')}
+      ${FS("Paid from (check / transfer)", "pay_account_id", opts(banks, "id", acctLabel, ""))}<div class="span2">${F("Note", "memo", "", 'placeholder="e.g. 3 days framing"')}</div></div>
+      <p class="muted" style="margin:12px 0 0">Recorded as this job's wage cost. Withholding and payroll tax filing are not calculated here.</p>`,
+    onSubmit: async (f, d) => { await api("POST", `/projects/${el.dataset.id}/labor`, d); closeModal(); toast("Payment recorded"); route(); },
+  });
+};
