@@ -1,0 +1,30 @@
+# Run on a small server with a domain name pointing at it:
+#   echo "DOMAIN=books.example.com" > .env
+#   docker compose -f docker-compose.https.yml up -d --build
+services:
+  vaccounting:
+    build: .
+    expose:
+      - "8000"                       # not published to the internet; only Caddy can reach it
+    volumes:
+      - vaccounting-data:/data       # database and daily backups live here
+    environment:
+      VACCOUNTING_SECURE_COOKIE: "1" # login cookie only travels over HTTPS
+      VACCOUNTING_TRUST_PROXY: "1"   # use the visitor's real IP (from Caddy) for login-attempt limits
+    restart: unless-stopped
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - vaccounting
+    restart: unless-stopped
+volumes:
+  vaccounting-data:
+  caddy-data:

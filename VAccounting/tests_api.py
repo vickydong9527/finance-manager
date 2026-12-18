@@ -1,5 +1,5 @@
 """End-to-end API tests. Run: python3 tests_api.py   (starts its own server on a temp DB)"""
-import datetime as _dt, json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error, http.cookiejar
+import datetime as _dt, re, json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error, http.cookiejar
 
 PORT = 8765
 tmp = tempfile.mkdtemp()
@@ -455,6 +455,64 @@ try:
     s, r = a.call("POST", f"/api/expenses/{w1['id']}/void", {}); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("voiding a worker payment removes it from job cost", jd["labor_cost"] == 450, jd)
     s, pgs = a.call("GET", f"/api/projects/{jb['id']}"); pid_ = pgs["progress"][0]["id"]; s, r = a.call("DELETE", f"/api/progress/{pid_}"); check("delete a progress entry", s == 200)
     s, r = a.call("DELETE", f"/api/projects/{jb['id']}"); check("job with history cannot be deleted", s == 409)
+
+    # ---- workers / 1099
+    s, ws = a.call("GET", "/api/workers?year=2026"); names = {w["name"]: w for w in ws["workers"]}
+    check("job payments created worker records automatically", {"Mike", "Carlos", "Dan"} <= set(names), list(names))
+    check("cash worker tracked: Carlos 150 cash, below threshold", names["Carlos"]["paid"] == 150 and names["Carlos"]["cash"] == 150 and names["Carlos"]["status"] == "ok", names["Carlos"])
+    s, nw = a.call("POST", "/api/workers", {"name": "Ana Lopez", "phone": "617-555-0100", "entity_type": "individual", "tax_id": "123-45-6789"}); check("add worker", s == 200, nw)
+    s, r = a.call("POST", "/api/workers", {"name": "ana lopez"}); check("duplicate worker name rejected", s == 409)
+    s, r = a.call("POST", "/api/workers", {"name": "Bad Type", "entity_type": "wizard"}); check("bad entity type rejected", s == 400)
+    s, p1 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-08", "worker_id": nw["id"], "amount": 450, "method": "check"}); check("pay worker by id", s == 200, p1)
+    s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]; check("450 is still below the $500 warning line", ana["status"] == "ok" and ana["paid"] == 450, ana)
+    s, p3 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-08", "worker_id": nw["id"], "amount": 60, "method": "check"}); s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]; check("510 triggers the 'close to $600' warning", ana["status"] == "near", ana)
+    s, p2 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-09", "worker_id": nw["id"], "amount": 140, "method": "cash"}); check("second payment", s == 200)
+    s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]
+    check("650 total, no W-9 on file -> flagged: reportable but W-9 missing", ana["status"] == "needs_w9" and ana["paid"] == 650 and ana["cash"] == 140 and ana["jobs"] == 1, ana)
+    check("worker list masks TIN for the list? (admin sees it)", ana["tin"] == "123-45-6789")
+    s, r = a.call("PUT", f"/api/workers/{nw['id']}", {"name": "Ana Lopez", "tax_id": "123-45-6789", "entity_type": "individual", "w9_on_file": True, "w9_date": "2026-12-09"}); check("record W-9", s == 200, r)
+    s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]; check("W-9 on file -> File a 1099-NEC", ana["status"] == "file_1099" and ana["w9_on_file"], ana)
+    check("summary counts what to file", ws["summary"]["to_file"] >= 1, ws["summary"])
+    s, wd = a.call("GET", f"/api/workers/{nw['id']}?year=2026"); check("worker detail: payments by job and method", len(wd["payments"]) == 3 and wd["by_job"][0]["amount"] == 650 and {x["method"] for x in wd["payments"]} == {"check", "cash"}, wd)
+    s, r = a.call("PUT", f"/api/workers/{nw['id']}", {"name": "Ana Lopez", "entity_type": "corporation", "w9_on_file": True}); s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]; check("corporation is shown as exempt", ana["status"] == "exempt", ana)
+    s, r = a.call("PUT", f"/api/workers/{nw['id']}", {"name": "Ana Lopez", "tax_id": "123-45-6789", "entity_type": "individual", "w9_on_file": True, "w9_date": "2026-12-09"})
+    s, f = a.call("GET", "/api/reports/1099?year=2026"); row = [x for x in f["rows"] if x["label"] == "Ana Lopez"][0]; check("1099 report shows W-9, cash and status", row["total"] == 650 and row["w9"] == "Yes" and row["cash"] == 140 and "Reportable" in row["flag"], row)
+
+    # ---- change orders
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/changes", {"label": "x", "amount": 0}); check("zero change rejected", s == 400)
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/changes", {"amount": 500}); check("change needs a description", s == 400)
+    s, co1 = a.call("POST", f"/api/projects/{jb['id']}/changes", {"date": "2026-12-10", "label": "Add island", "reason": "Customer asked", "amount": 1500, "add_step": True}); check("approved change order", s == 200, co1)
+    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("contract 10000 -> 11500, original kept, a step added", jd["contract"] == 11500 and jd["original_contract"] == 10000 and jd["approved_changes"] == 1500 and any("Add island" in m["label"] for m in jd["milestones"]), jd["contract"])
+    s, co2 = a.call("POST", f"/api/projects/{jb['id']}/changes", {"label": "Maybe add lights", "amount": 400, "status": "pending"}); s, jd = a.call("GET", f"/api/projects/{jb['id']}")
+    check("pending change does not touch the contract", jd["contract"] == 11500 and jd["pending_changes"] == 400, jd)
+    s, r = a.call("POST", f"/api/changes/{co2['id']}/approve", {}); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("approving adds it", jd["contract"] == 11900 and jd["pending_changes"] == 0, jd["contract"])
+    s, r = a.call("POST", f"/api/changes/{co2['id']}/approve", {}); check("cannot approve twice", s == 409)
+    s, co3 = a.call("POST", f"/api/projects/{jb['id']}/changes", {"label": "Drop backsplash", "amount": -700}); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("negative change reduces contract", jd["contract"] == 11200, jd["contract"])
+    s, r = a.call("POST", f"/api/projects/{jb['id']}/changes", {"label": "Too much", "amount": -99999}); check("change below zero rejected", s == 400)
+    s, r = a.call("DELETE", f"/api/changes/{co3['id']}"); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("deleting a change reverses it", jd["contract"] == 11900, jd["contract"])
+    s, r = a.call("DELETE", f"/api/changes/{co1['id']}"); s, r2 = a.call("DELETE", f"/api/changes/{co2['id']}"); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("back to the original contract", jd["contract"] == 10000 and not jd["changes"], jd["contract"])
+
+    # ---- estimate -> job
+    s, es = a.call("POST", "/api/estimates", {"customer_id": c2["id"], "issue_date": "2026-12-10", "items": [{"description": "Bathroom remodel", "qty": 1, "unit_price": 8000, "account_id": acc["4000"]}]}); check("estimate created", s == 200, es)
+    s, ej = a.call("POST", f"/api/estimates/{es['id']}/to-job", {"start_date": "2027-01-05"}); check("estimate to job", s == 200, ej)
+    s, jd = a.call("GET", f"/api/projects/{ej['project_id']}"); check("job has contract 8000 and a 30/40/30 schedule", jd["contract"] == 8000 and [m["amount"] for m in jd["milestones"]] == [2400, 3200, 2400] and jd["start_date"] == "2027-01-05", jd)
+    s, r = a.call("POST", f"/api/estimates/{es['id']}/to-job", {}); check("estimate cannot become two jobs", s == 409)
+    s, eg = a.call("GET", f"/api/estimates/{es['id']}"); check("estimate is marked accepted and linked", eg["raw_status"] == "accepted" and eg["job_id"] == ej["project_id"], eg.get("raw_status"))
+    s, es2 = a.call("POST", "/api/estimates", {"customer_id": c2["id"], "issue_date": "2026-12-10", "items": [{"description": "Paint", "qty": 1, "unit_price": 1000, "account_id": acc["4000"]}]})
+    s, r = a.call("POST", f"/api/estimates/{es2['id']}/to-job", {"steps": [{"label": "All", "kind": "final", "percent": 50}]}); check("steps must total 100%", s == 400)
+    s, ej2 = a.call("POST", f"/api/estimates/{es2['id']}/to-job", {"steps": [{"label": "Half", "percent": 33.3}, {"label": "Rest", "percent": 66.7}]}); s, jd = a.call("GET", f"/api/projects/{ej2['project_id']}"); check("custom steps add up exactly to the contract", s == 200 and sum(m["amount"] for m in jd["milestones"]) == 1000, jd["milestones"])
+
+    # ---- invoice print data
+    s, inv = a.call("GET", f"/api/invoices/{bl['invoice_id']}"); check("job invoice carries job summary and company letterhead", inv["job"]["name"] == "Kitchen remodel" and inv["job"]["contract"] == 10000 and inv["company"]["name"], inv.get("job"))
+
+    # ---- year-end package
+    import io as _io, zipfile as _zf
+    rq = urllib.request.Request(BASE + "/api/export/year-end?year=2026", headers={"X-Requested-With": "vaccounting"}); rs = a.op.open(rq); xb = rs.read()
+    z = _zf.ZipFile(_io.BytesIO(xb)); wbx = z.read("xl/workbook.xml").decode()
+    check("year-end package is an Excel workbook with all sheets", rs.status == 200 and all(n in wbx for n in ("Profit and Loss", "Balance Sheet", "1099 Workers", "Worker Payments", "Jobs", "Journal")), wbx[:200])
+    sheet = {n: i for i, n in enumerate(re.findall(r'<sheet name="([^"]+)"', wbx), 1)}
+    wsx = z.read(f"xl/worksheets/sheet{sheet['Worker Payments']}.xml").decode(); check("worker payments sheet lists Ana and cash", "Ana Lopez" in wsx and "cash" in wsx)
+    s, r = a.call("GET", "/api/export/year-end?year=1800"); check("bad year rejected", s == 400)
 
     # login throttle
     bad = Client()

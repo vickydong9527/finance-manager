@@ -98,7 +98,7 @@ const HOME_GROUPS = [["Are we on track?", ["income-expense", "spending", "budget
 const visibleReports = () => (isHome() ? REPORTS.filter((r) => HOME_REPORTS[r[0]]).map((r) => [r[0], HOME_REPORTS[r[0]], r[2]]) : REPORTS.filter((r) => !["spending", "income-expense"].includes(r[0]) || r[0] === "spending"));
 function reportsHome() {
   const groups = isHome() ? HOME_GROUPS : REPORT_GROUPS, list = visibleReports();
-  return pageTop("Reports", "Pick the question you want answered.") + `<div class="stack">${groups.map(([title, ids]) => `<div><h2 style="margin-bottom:10px">${title}</h2><div class="report-grid">${ids.map((id) => `<a class="report-card" href="#/reports/${id}"><strong>${esc(list.find((r) => r[0] === id)[1])}</strong><span>${esc(REPORT_PLAIN[id])}</span></a>`).join("")}</div></div>`).join("")}</div>`;
+  return pageTop("Reports", "Pick the question you want answered.") + `<div class="stack">${groups.map(([title, ids]) => `<div><h2 style="margin-bottom:10px">${title}</h2><div class="report-grid">${ids.map((id) => `<a class="report-card" href="#/reports/${id}"><strong>${esc(list.find((r) => r[0] === id)[1])}</strong><span>${esc(REPORT_PLAIN[id])}</span></a>`).join("")}</div></div>`).join("")}${isHome() ? "" : yearEndCard()}</div>`;
 }
 FORMS["report-ctl"] = (f, d) => {
   const p = new URLSearchParams();

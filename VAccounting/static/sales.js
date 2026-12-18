@@ -85,7 +85,7 @@ page(/^\/invoices\/(\d+)$/, async (m) => {
       ${d.items.map((i) => `<tr><td>${esc(i.description)}${i.taxable ? "" : ' <span class="muted">(non-taxable)</span>'}</td><td class="m">${i.qty}</td><td class="m">${money(i.unit_price)}</td><td class="m">${money(i.amount)}</td></tr>`).join("")}</tbody></table>
     <div class="totals"><div><span>Subtotal</span><span class="num">${money(d.subtotal)}</span></div>${d.tax ? `<div><span>Sales tax (${d.tax_rate}%)</span><span class="num">${money(d.tax)}</span></div>` : ""}
       <div><span>Total</span><span class="num">${money(d.total)}</span></div>${d.paid ? `<div><span>Paid</span><span class="num">−${money(d.paid)}</span></div>` : ""}<div class="due"><span>Balance due</span><span class="num">${money(d.balance)}</span></div></div>
-    ${d.notes ? `<p style="margin-top:28px;white-space:pre-wrap">${esc(d.notes)}</p>` : ""}${co.invoice_footer ? `<p class="muted" style="margin-top:20px">${esc(co.invoice_footer)}</p>` : ""}</div>${payTable(d, "invoice")}${await attachPanel("invoice", d.id)}`;
+    ${invoiceJobBlock(d)}${d.notes ? `<p style="margin-top:28px;white-space:pre-wrap">${esc(d.notes)}</p>` : ""}${co.invoice_footer ? `<p class="muted" style="margin-top:20px">${esc(co.invoice_footer)}</p>` : ""}</div>${payTable(d, "invoice")}${await attachPanel("invoice", d.id)}`;
 });
 
 const projectSel = (sel) => FS("Project (optional)", "project_id", opts(S.projects.filter((p) => p.status === "active" || String(p.id) === String(sel)), "id", "name", sel, "— none —"));

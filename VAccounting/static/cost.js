@@ -99,7 +99,7 @@ page(/^\/projects\/(\d+)$/, async (m) => {
   const p = await api("GET", `/projects/${m[1]}`);
   const used = p.budget ? Math.min(100, (p.cost / p.budget) * 100) : 0;
   return pageTop(p.name, [p.customer_name, `<span class="badge ${p.status === "active" ? "open" : "paid"}">${p.status}</span>`].filter(Boolean).join(" · "),
-    `<a class="btn" href="#/projects">Back</a>${can.write() ? `<a class="btn" href="#/invoices/new?project=${p.id}${p.customer_id ? "&customer=" + p.customer_id : ""}">New invoice</a><a class="btn" href="#/bills/new?project=${p.id}">Enter bill</a><button class="btn" data-act="edit-project" data-id="${p.id}">Edit</button><button class="btn danger" data-act="del-project" data-id="${p.id}">Delete</button>` : ""}`) +
+    `<a class="btn" href="#/projects">Back</a>${p.contract ? `<a class="btn" href="#/projects/${p.id}/statement">Job statement</a>` : ""}${can.write() ? `<a class="btn" href="#/invoices/new?project=${p.id}${p.customer_id ? "&customer=" + p.customer_id : ""}">New invoice</a><a class="btn" href="#/bills/new?project=${p.id}">Enter bill</a><button class="btn" data-act="edit-project" data-id="${p.id}">Edit</button><button class="btn danger" data-act="del-project" data-id="${p.id}">Delete</button>` : ""}`) +
     `<div class="grid c4" style="margin-bottom:18px"><div class="panel kpi"><div class="t">Revenue</div><div class="v">${USD.format(p.revenue)}</div></div><div class="panel kpi"><div class="t">Cost</div><div class="v">${USD.format(p.cost)}</div><div class="s">${moneyTxt(p.cogs)} product · ${moneyTxt(p.bills_cost)} bills · ${moneyTxt(p.expenses_cost)} expenses</div></div>
       <div class="panel kpi"><div class="t">Profit</div><div class="v ${p.profit < 0 ? "neg" : ""}">${USD.format(p.profit)}</div></div><div class="panel kpi"><div class="t">Margin</div><div class="v">${marginTxt(p.margin)}</div></div></div>
     ${p.budget ? `<div class="panel" style="margin-bottom:18px"><div class="bd"><div class="row spread"><strong>Cost against budget</strong><span class="num ${p.cost > p.budget ? "neg" : ""}">${moneyTxt(p.cost)} of ${moneyTxt(p.budget)}</span></div><div class="bar-row" style="padding-bottom:0"><div class="track"><b style="width:${used}%;${p.cost > p.budget ? "background:var(--neg)" : ""}"></b></div></div></div></div>` : ""}
@@ -135,11 +135,11 @@ function jobPanel(p) {
       <div class="bar-row"><div class="track"><b style="width:${Math.min(100, p.percent_complete)}%"></b></div></div>
       ${p.unbilled_work > 0 ? `<div class="attn warn" style="display:flex"><i>!</i><span>About ${USD.format(p.unbilled_work)} of finished work has not been billed. Bill the next step.</span></div>` : '<div class="muted">Everything finished so far has been billed.</div>'}
       <p class="muted" style="font-size:12px;margin:8px 0 0">Progress is for your tracking. It does not change the books until you create an invoice.</p></div>
-      ${p.progress.length ? `<div class="ruled" style="padding:0 16px 12px">${p.progress.slice(0, 5).map((g) => `<div><span>${fmtDate(g.date)} · ${g.percent}%${g.note ? " · " + esc(g.note) : ""}</span>${w ? `<button class="btn sm" data-act="del-progress" data-id="${g.id}">×</button>` : ""}</div>`).join("")}</div>` : ""}</div></div>`;
+      ${p.progress.length ? `<div class="ruled" style="padding:0 16px 12px">${p.progress.slice(0, 5).map((g) => `<div><span>${fmtDate(g.date)} · ${g.percent}%${g.note ? " · " + esc(g.note) : ""}</span>${w ? `<button class="btn sm" data-act="del-progress" data-id="${g.id}">×</button>` : ""}</div>`).join("")}</div>` : ""}</div></div>${changesPanel(p)}`;
 }
 function laborPanel(p) {
   return `<div class="panel" style="margin-bottom:18px"><div class="hd"><h2>Paid to workers on this job</h2><span class="row"><span class="num">${moneyTxt(p.labor_cost)}</span>${can.write() ? `<button class="btn sm" data-act="pay-worker" data-id="${p.id}">Pay a worker</button>` : ""}</span></div>${table([
-    { label: "Date", f: (e) => fmtDate(e.date) }, { label: "Worker", f: (e) => esc(e.payee_name) }, { label: "How paid", f: (e) => esc(e.pay_method) },
+    { label: "Date", f: (e) => fmtDate(e.date) }, { label: "Worker", f: (e) => (e.vendor_id ? `<a href="#/workers/${e.vendor_id}">${esc(e.payee_name)}</a>` : esc(e.payee_name)) }, { label: "How paid", f: (e) => esc(e.pay_method) },
     { label: "Amount", m: 1, f: (e) => (e.voided ? `<s>${money(e.amount)}</s>` : money(e.amount)) }], p.labor, { empty: "No worker payments yet. Pay by check, transfer or cash; it counts as this job's cost and as wages." })}</div>`;
 }
 ACT["add-ms"] = (el) => modal({
@@ -161,10 +161,10 @@ ACT["pay-worker"] = (el) => {
   const banks = S.accounts.filter((a) => a.subtype === "bank" && a.active);
   modal({
     title: "Pay a worker for this job", submit: "Record payment",
-    body: `<div class="grid">${F("Worker", "worker", "", "required")}${F("Amount", "amount", "", 'required step="0.01" min="0.01"', "number")}${F("Date", "date", today(), "required", "date")}
+    body: `<div class="grid">${F("Worker (pick or type a new name)", "worker", "", 'required list="worker-list" autocomplete="off"')}<datalist id="worker-list">${S.vendors.filter((v) => v.is_1099).map((v) => `<option value="${esc(v.name)}">`).join("")}</datalist>${F("Amount", "amount", "", 'required step="0.01" min="0.01"', "number")}${F("Date", "date", today(), "required", "date")}
       ${FS("How paid", "method", '<option value="check">Check</option><option value="transfer">Bank transfer</option><option value="cash">Cash (from the drawer)</option>')}
       ${FS("Paid from (check / transfer)", "pay_account_id", opts(banks, "id", acctLabel, ""))}<div class="span2">${F("Note", "memo", "", 'placeholder="e.g. 3 days framing"')}</div></div>
-      <p class="muted" style="margin:12px 0 0">Recorded as this job's wage cost. Withholding and payroll tax filing are not calculated here.</p>`,
-    onSubmit: async (f, d) => { await api("POST", `/projects/${el.dataset.id}/labor`, d); closeModal(); toast("Payment recorded"); route(); },
+      <p class="muted" style="margin:12px 0 0">Recorded as this job's wage cost and added to the worker's yearly total for their 1099. Withholding and payroll tax filing are not calculated here.</p>`,
+    onSubmit: async (f, d) => { await api("POST", `/projects/${el.dataset.id}/labor`, d); closeModal(); await loadRefs(); toast("Payment recorded"); route(); },
   });
 };

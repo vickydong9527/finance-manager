@@ -42,6 +42,15 @@ STATIC = BASE / "static"
 SESSION_TTL = 7 * 24 * 3600
 COOKIE = "vaccounting_session"
 SECURE_COOKIE = os.environ.get("VACCOUNTING_SECURE_COOKIE") == "1"  # set when served over HTTPS
+TRUST_PROXY = os.environ.get("VACCOUNTING_TRUST_PROXY") == "1"      # set only when a reverse proxy (Caddy/nginx) is in front
+
+
+def client_ip(h):
+    if TRUST_PROXY:
+        f = (h.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if f:
+            return f[:64]
+    return h.client_address[0]
 VERBOSE = False
 
 # --------------------------------------------------------------------------- schema
@@ -132,6 +141,9 @@ CREATE TABLE IF NOT EXISTS job_milestones(
   amount INTEGER NOT NULL, due_date TEXT, invoice_id INTEGER, sort INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS job_progress(
   id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), date TEXT NOT NULL, percent REAL NOT NULL, note TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS job_changes(
+  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), date TEXT NOT NULL, label TEXT NOT NULL, reason TEXT,
+  amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'approved', created_by INTEGER, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recurring(
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('invoice','bill')), name TEXT, frequency TEXT NOT NULL,
   start_date TEXT NOT NULL, next_date TEXT NOT NULL, end_date TEXT, runs INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
@@ -280,7 +292,7 @@ def migrate(db):
                           ("invoices", "project_id", "INTEGER"), ("bills", "project_id", "INTEGER"), ("expenses", "project_id", "INTEGER"),
                           ("contacts", "tax_rate_id", "INTEGER"),
                           ("projects", "contract", "INTEGER NOT NULL DEFAULT 0"), ("projects", "start_date", "TEXT"), ("projects", "end_date", "TEXT"),
-                          ("projects", "retainage_pct", "REAL NOT NULL DEFAULT 0"), ("projects", "address", "TEXT"), ("expenses", "pay_method", "TEXT"), ("company", "kind", "TEXT NOT NULL DEFAULT 'business'")]:
+                          ("projects", "retainage_pct", "REAL NOT NULL DEFAULT 0"), ("projects", "address", "TEXT"), ("expenses", "pay_method", "TEXT"), ("contacts", "w9_on_file", "INTEGER NOT NULL DEFAULT 0"), ("contacts", "w9_date", "TEXT"), ("contacts", "entity_type", "TEXT NOT NULL DEFAULT 'individual'"), ("estimates", "project_id", "INTEGER"), ("company", "kind", "TEXT NOT NULL DEFAULT 'business'")]:
         if col not in {r[1] for r in db.execute(f"PRAGMA table_info({tbl})")}:
             db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
     co = db.execute("SELECT kind FROM company").fetchone()
@@ -1328,7 +1340,21 @@ def invoice_detail(db, iid):
 
 @route("GET", "/api/invoices/:id")
 def r_invoice_get(c):
-    return invoice_detail(c.db, c.p["id"])
+    d = invoice_detail(c.db, c.p["id"])
+    if d.get("project_id"):
+        d["job"] = job_summary(c.db, d["project_id"])
+    d["company"] = company_out(c.db)
+    return d
+
+
+def job_summary(db, pid):
+    r = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    if not r:
+        return None
+    st = project_stats(db, pid)
+    chg = db.execute("SELECT COALESCE(SUM(amount),0) FROM job_changes WHERE project_id=? AND status='approved'", (pid,)).fetchone()[0]
+    return {"id": r["id"], "name": r["name"], "address": r["address"], "contract": st["contract"], "original_contract": D(r["contract"] - chg), "changes": D(chg), "billed": st["billed"], "collected": st["collected"],
+            "owed": st["owed_by_customer"], "to_bill": st["to_bill"], "percent": st["percent_complete"], "retainage_held": st["retainage_held"], "retainage_pct": r["retainage_pct"]}
 
 
 @route("POST", "/api/invoices", "write")
@@ -1762,6 +1788,32 @@ def rep_ledger(c):
                         {"key": "debit", "label": "Debit", "type": "money"}, {"key": "credit", "label": "Credit", "type": "money"}, {"key": "balance", "label": "Balance", "type": "money"}], "rows": out}
 
 
+def vendor_paid(db, vid, s, e):
+    """(total paid, paid in cash) to a vendor/worker in the period; credit-card payments are excluded (the card company reports those on 1099-K)."""
+    bp = db.execute("SELECT COALESCE(SUM(p.amount),0), COALESCE(SUM(CASE WHEN a.subtype='cash' THEN p.amount ELSE 0 END),0) FROM payments p JOIN bills b ON b.id=p.doc_id JOIN accounts a ON a.id=p.account_id "
+                    "WHERE p.kind='bill' AND p.voided=0 AND b.vendor_id=? AND p.date BETWEEN ? AND ? AND a.subtype<>'creditcard'", (vid, s, e)).fetchone()
+    ex = db.execute("SELECT COALESCE(SUM(x.amount),0), COALESCE(SUM(CASE WHEN a.subtype='cash' THEN x.amount ELSE 0 END),0) FROM expenses x JOIN accounts a ON a.id=x.pay_account_id "
+                    "WHERE x.voided=0 AND x.vendor_id=? AND x.date BETWEEN ? AND ? AND a.subtype<>'creditcard'", (vid, s, e)).fetchone()
+    return bp[0] + ex[0], bp[1] + ex[1]
+
+
+ENTITY_TYPES = ("individual", "llc", "partnership", "corporation")
+
+
+def worker_status(v, total):
+    """Plain-language 1099 status for one worker."""
+    if v["entity_type"] == "corporation":
+        return "exempt"
+    if total >= 60000:
+        return "needs_w9" if (not v["w9_on_file"] or not (v["tax_id"] or "").strip()) else "file_1099"
+    if total >= 50000:
+        return "near"
+    return "ok"
+
+
+STATUS_TEXT = {"exempt": "Corporation: usually no 1099 needed", "file_1099": "File a 1099-NEC", "needs_w9": "Reportable, but W-9 / TIN is missing", "near": "Close to $600", "ok": "Below $600"}
+
+
 @route("GET", "/api/reports/1099")
 def rep_1099(c):
     yr = int(c.qs("year") or date.today().year)
@@ -1769,15 +1821,114 @@ def rep_1099(c):
     vs = c.db.execute("SELECT * FROM contacts WHERE kind='vendor' AND is_1099=1 ORDER BY name COLLATE NOCASE").fetchall()
     out = []
     for v in vs:
-        bp = c.db.execute("SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN bills b ON b.id=p.doc_id JOIN accounts a ON a.id=p.account_id "
-                          "WHERE p.kind='bill' AND p.voided=0 AND b.vendor_id=? AND p.date BETWEEN ? AND ? AND a.subtype<>'creditcard'", (v["id"], s, e)).fetchone()[0]
-        ex = c.db.execute("SELECT COALESCE(SUM(x.amount),0) FROM expenses x JOIN accounts a ON a.id=x.pay_account_id WHERE x.voided=0 AND x.vendor_id=? AND x.date BETWEEN ? AND ? AND a.subtype<>'creditcard'", (v["id"], s, e)).fetchone()[0]
-        tot = bp + ex
-        out.append({"label": v["name"], "tax_id": v["tax_id"] or "Missing", "address": v["address"] or "", "city": v["city"] or "", "state": v["state"] or "", "zip": v["zip"] or "",
-                    "total": D(tot), "flag": "Reportable (≥ $600)" if tot >= 60000 else "Below threshold", "_k": "item"})
-    return {"title": f"1099 Vendor Payments — {yr}", "subtitle": "Vendors flagged as 1099 contractors. Payments by credit card are excluded (reported by the card processor on 1099-K).",
-            "columns": [{"key": "label", "label": "Vendor"}, {"key": "tax_id", "label": "TIN"}, {"key": "address", "label": "Address"}, {"key": "city", "label": "City"}, {"key": "state", "label": "State"},
-                        {"key": "zip", "label": "ZIP"}, {"key": "total", "label": "Paid in year", "type": "money"}, {"key": "flag", "label": "Status"}], "rows": out}
+        tot, cash = vendor_paid(c.db, v["id"], s, e)
+        st = worker_status(v, tot)
+        out.append({"label": v["name"], "tax_id": v["tax_id"] or "Missing", "w9": "Yes" if v["w9_on_file"] else "No", "entity": v["entity_type"], "address": v["address"] or "", "city": v["city"] or "", "state": v["state"] or "", "zip": v["zip"] or "",
+                    "total": D(tot), "cash": D(cash), "flag": "Reportable (≥ $600)" if tot >= 60000 and st != "exempt" else ("Exempt (corporation)" if st == "exempt" and tot >= 60000 else "Below threshold"), "status": st, "_k": "item"})
+    return {"title": f"1099 Vendor Payments — {yr}", "subtitle": "Vendors and workers flagged as 1099 contractors. Payments by credit card are excluded (reported by the card processor on 1099-K).",
+            "columns": [{"key": "label", "label": "Vendor"}, {"key": "tax_id", "label": "TIN"}, {"key": "w9", "label": "W-9 on file"}, {"key": "entity", "label": "Type"}, {"key": "address", "label": "Address"}, {"key": "city", "label": "City"}, {"key": "state", "label": "State"},
+                        {"key": "zip", "label": "ZIP"}, {"key": "total", "label": "Paid in year", "type": "money"}, {"key": "cash", "label": "Of which cash", "type": "money"}, {"key": "flag", "label": "Status"}], "rows": out}
+
+
+# ---- workers (independent contractors): profile, W-9 tracking, yearly totals, 1099 list
+
+def mask_tin(t):
+    t = (t or "").strip()
+    return ("•••-••-" + t[-4:]) if len(t) >= 4 else ("" if not t else "••••")
+
+
+def can_see_tin(c):
+    return (c.user or {}).get("role") != "viewer"
+
+
+def worker_fields(b, partial=False):
+    name = need(b, "name", "Worker name")
+    et = b.get("entity_type") or "individual"
+    if et not in ENTITY_TYPES:
+        raise ApiError(400, "Type must be individual, LLC, partnership or corporation")
+    w9d = pdate(b["w9_date"], "W-9 date") if b.get("w9_date") else None
+    email = text(b, "email", 120)
+    if email and not valid_email(email):
+        raise ApiError(400, "Enter a valid email address")
+    return {"name": name, "email": email, "phone": text(b, "phone", 40), "address": text(b, "address", 200), "city": text(b, "city", 80), "state": text(b, "state", 20), "zip": text(b, "zip", 20),
+            "tax_id": text(b, "tax_id", 20), "notes": text(b, "notes", 300), "entity_type": et, "w9_on_file": 1 if b.get("w9_on_file") else 0, "w9_date": w9d}
+
+
+@route("GET", "/api/workers")
+def r_workers(c):
+    yr = int(c.qs("year") or date.today().year)
+    s, e = f"{yr}-01-01", f"{yr}-12-31"
+    show = can_see_tin(c)
+    out = []
+    for v in c.db.execute("SELECT * FROM contacts WHERE kind='vendor' AND is_1099=1 AND active=1 ORDER BY name COLLATE NOCASE").fetchall():
+        tot, cash = vendor_paid(c.db, v["id"], s, e)
+        st = worker_status(v, tot)
+        jobs = c.db.execute("SELECT COUNT(DISTINCT project_id) FROM expenses WHERE vendor_id=? AND voided=0 AND project_id IS NOT NULL AND date BETWEEN ? AND ?", (v["id"], s, e)).fetchone()[0]
+        last = c.db.execute("SELECT MAX(date) FROM expenses WHERE vendor_id=? AND voided=0", (v["id"],)).fetchone()[0]
+        out.append({"id": v["id"], "name": v["name"], "phone": v["phone"], "tin": (v["tax_id"] or "") if show else mask_tin(v["tax_id"]), "has_tin": bool((v["tax_id"] or "").strip()), "w9_on_file": bool(v["w9_on_file"]), "w9_date": v["w9_date"],
+                    "entity_type": v["entity_type"], "paid": D(tot), "cash": D(cash), "jobs": jobs, "last_paid": last, "status": st, "status_text": STATUS_TEXT[st]})
+    n_file = sum(1 for w in out if w["status"] == "file_1099")
+    n_missing = sum(1 for w in out if w["status"] == "needs_w9" or (not w["w9_on_file"] and w["paid"] > 0 and w["entity_type"] != "corporation"))
+    return {"year": yr, "workers": out, "summary": {"count": len(out), "to_file": n_file + sum(1 for w in out if w["status"] == "needs_w9"), "missing_w9": n_missing, "total_paid": round(sum(w["paid"] for w in out), 2)}}
+
+
+@route("POST", "/api/workers", "write")
+def r_worker_new(c):
+    f = worker_fields(c.body)
+    if c.db.execute("SELECT 1 FROM contacts WHERE kind='vendor' AND name=? COLLATE NOCASE", (f["name"],)).fetchone():
+        raise ApiError(409, "A vendor or worker with that name already exists")
+    cur = c.db.execute("INSERT INTO contacts(kind,name,email,phone,address,city,state,zip,tax_id,notes,terms_days,is_1099,entity_type,w9_on_file,w9_date,created_at) VALUES('vendor',?,?,?,?,?,?,?,?,?,0,1,?,?,?,?)",
+                       (f["name"], f["email"], f["phone"], f["address"], f["city"], f["state"], f["zip"], f["tax_id"], f["notes"], f["entity_type"], f["w9_on_file"], f["w9_date"], now()))
+    audit(c.db, c.user, "worker_create", "contact", cur.lastrowid, f["name"])
+    return {"id": cur.lastrowid}
+
+
+@route("PUT", "/api/workers/:id", "write")
+def r_worker_upd(c):
+    r = c.db.execute("SELECT * FROM contacts WHERE id=? AND kind='vendor'", (c.p["id"],)).fetchone()
+    if not r:
+        raise ApiError(404, "Worker not found")
+    f = worker_fields(c.body)
+    if f["name"].lower() != r["name"].lower() and c.db.execute("SELECT 1 FROM contacts WHERE kind='vendor' AND name=? COLLATE NOCASE AND id<>?", (f["name"], r["id"])).fetchone():
+        raise ApiError(409, "A vendor or worker with that name already exists")
+    c.db.execute("UPDATE contacts SET name=?,email=?,phone=?,address=?,city=?,state=?,zip=?,tax_id=?,notes=?,entity_type=?,w9_on_file=?,w9_date=?,is_1099=1 WHERE id=?",
+                 (f["name"], f["email"], f["phone"], f["address"], f["city"], f["state"], f["zip"], f["tax_id"], f["notes"], f["entity_type"], f["w9_on_file"], f["w9_date"], r["id"]))
+    audit(c.db, c.user, "worker_update", "contact", r["id"], f["name"])
+    return {"ok": True}
+
+
+@route("GET", "/api/workers/:id")
+def r_worker_get(c):
+    v = c.db.execute("SELECT * FROM contacts WHERE id=? AND kind='vendor'", (c.p["id"],)).fetchone()
+    if not v:
+        raise ApiError(404, "Worker not found")
+    yr = int(c.qs("year") or date.today().year)
+    s, e = f"{yr}-01-01", f"{yr}-12-31"
+    tot, cash = vendor_paid(c.db, v["id"], s, e)
+    st = worker_status(v, tot)
+    pays = rows(c.db.execute("SELECT x.id, x.date, x.amount, x.pay_method, x.memo, x.voided, x.project_id, p.name AS project_name, a.subtype AS pay_type FROM expenses x LEFT JOIN projects p ON p.id=x.project_id JOIN accounts a ON a.id=x.pay_account_id "
+                             "WHERE x.vendor_id=? AND x.date BETWEEN ? AND ? ORDER BY x.date DESC, x.id DESC", (v["id"], s, e)))
+    for x in pays:
+        x["amount"] = D(x["amount"])
+        x["method"] = x["pay_method"] or ("credit card" if x["pay_type"] == "creditcard" else x["pay_type"])
+    by_job = {}
+    for x in pays:
+        if not x["voided"]:
+            k = x["project_name"] or "(not tied to a job)"
+            by_job[k] = round(by_job.get(k, 0) + x["amount"], 2)
+    d = {k: v[k] for k in ("id", "name", "email", "phone", "address", "city", "state", "zip", "notes", "entity_type", "w9_date")}
+    d.update(w9_on_file=bool(v["w9_on_file"]), tin=(v["tax_id"] or "") if can_see_tin(c) else mask_tin(v["tax_id"]), year=yr, paid=D(tot), cash=D(cash), status=st, status_text=STATUS_TEXT[st],
+             payments=pays, by_job=[{"job": k, "amount": a} for k, a in sorted(by_job.items(), key=lambda kv: -kv[1])])
+    return d
+
+
+def find_or_make_worker(db, name):
+    r = db.execute("SELECT id, is_1099 FROM contacts WHERE kind='vendor' AND name=? COLLATE NOCASE", (name,)).fetchone()
+    if r:
+        if not r["is_1099"]:
+            db.execute("UPDATE contacts SET is_1099=1 WHERE id=?", (r["id"],))
+        return r["id"]
+    return db.execute("INSERT INTO contacts(kind,name,terms_days,is_1099,entity_type,created_at) VALUES('vendor',?,0,1,'individual',?)", (name, now())).lastrowid
 
 
 # ---- banking: statement import, matching, reconciliation
@@ -2493,6 +2644,13 @@ def r_project_get(c):
     d["milestones"] = ms
     d["scheduled_total"] = round(sum(m["amount"] for m in ms), 2)
     d["progress"] = rows(c.db.execute("SELECT * FROM job_progress WHERE project_id=? ORDER BY date DESC, id DESC", (r["id"],)))
+    ch = rows(c.db.execute("SELECT * FROM job_changes WHERE project_id=? ORDER BY date DESC, id DESC", (r["id"],)))
+    for x in ch:
+        x["amount"] = D(x["amount"])
+    d["changes"] = ch
+    d["approved_changes"] = round(sum(x["amount"] for x in ch if x["status"] == "approved"), 2)
+    d["pending_changes"] = round(sum(x["amount"] for x in ch if x["status"] == "pending"), 2)
+    d["original_contract"] = round(d["contract"] - d["approved_changes"], 2)
     return d
 
 
@@ -2575,6 +2733,92 @@ def r_progress_del(c):
     return {"ok": True}
 
 
+@route("POST", "/api/projects/:id/changes", "write")
+def r_change_new(c):
+    """Change order: the customer adds or removes work. Approved changes adjust the contract total and stay on record."""
+    job = job_row(c.db, c.p["id"])
+    amt = to_cents(need(c.body, "amount", "Amount"), allow_neg=True)
+    if amt == 0:
+        raise ApiError(400, "Amount cannot be zero (use a negative amount for removed work)")
+    status = "pending" if c.body.get("status") == "pending" else "approved"
+    label = need(c.body, "label", "What changed")
+    d = pdate(c.body.get("date") or today_s())
+    if status == "approved" and job["contract"] + amt < 0:
+        raise ApiError(400, "That change would make the contract negative")
+    cur = c.db.execute("INSERT INTO job_changes(project_id,date,label,reason,amount,status,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                       (job["id"], d, label, text(c.body, "reason", 400), amt, status, c.uid, now()))
+    if status == "approved":
+        c.db.execute("UPDATE projects SET contract=contract+? WHERE id=?", (amt, job["id"]))
+        if c.body.get("add_step") and amt > 0:
+            n = c.db.execute("SELECT COALESCE(MAX(sort),0)+1 FROM job_milestones WHERE project_id=?", (job["id"],)).fetchone()[0]
+            c.db.execute("INSERT INTO job_milestones(project_id,label,kind,amount,sort,created_at) VALUES(?,?,?,?,?,?)", (job["id"], f"Change order: {label}"[:120], "progress", amt, n, now()))
+    audit(c.db, c.user, "change_order", "project", job["id"], f"{label} {D(amt):+,.2f} ({status})")
+    return {"id": cur.lastrowid}
+
+
+@route("POST", "/api/changes/:id/approve", "write")
+def r_change_approve(c):
+    ch = c.db.execute("SELECT * FROM job_changes WHERE id=?", (c.p["id"],)).fetchone()
+    if not ch:
+        raise ApiError(404, "Change order not found")
+    if ch["status"] == "approved":
+        raise ApiError(409, "Already approved")
+    job = job_row(c.db, ch["project_id"])
+    if job["contract"] + ch["amount"] < 0:
+        raise ApiError(400, "That change would make the contract negative")
+    c.db.execute("UPDATE job_changes SET status='approved' WHERE id=?", (ch["id"],))
+    c.db.execute("UPDATE projects SET contract=contract+? WHERE id=?", (ch["amount"], job["id"]))
+    audit(c.db, c.user, "change_approve", "project", job["id"], ch["label"])
+    return {"ok": True}
+
+
+@route("DELETE", "/api/changes/:id", "write")
+def r_change_del(c):
+    ch = c.db.execute("SELECT * FROM job_changes WHERE id=?", (c.p["id"],)).fetchone()
+    if not ch:
+        raise ApiError(404, "Change order not found")
+    if ch["status"] == "approved":
+        job = job_row(c.db, ch["project_id"])
+        billed = c.db.execute("SELECT COALESCE(SUM(subtotal),0) FROM invoices WHERE project_id=? AND voided=0", (job["id"],)).fetchone()[0]
+        if job["contract"] - ch["amount"] < billed:
+            raise ApiError(409, "Removing this change would put the contract below what is already billed")
+        c.db.execute("UPDATE projects SET contract=contract-? WHERE id=?", (ch["amount"], job["id"]))
+    c.db.execute("DELETE FROM job_changes WHERE id=?", (ch["id"],))
+    audit(c.db, c.user, "change_delete", "project", ch["project_id"], ch["label"])
+    return {"ok": True}
+
+
+@route("POST", "/api/estimates/:id/to-job", "write")
+def r_estimate_to_job(c):
+    """Customer said yes: turn the estimate into a job with the contract amount and a payment schedule."""
+    r = c.db.execute("SELECT e.*, c.name AS cname FROM estimates e JOIN contacts c ON c.id=e.customer_id WHERE e.id=?", (c.p["id"],)).fetchone()
+    if not r:
+        raise ApiError(404, "Estimate not found")
+    if r["project_id"]:
+        raise ApiError(409, "This estimate already has a job")
+    if r["status"] in ("converted", "declined"):
+        raise ApiError(409, f"A {r['status']} estimate cannot become a job")
+    steps = c.body.get("steps")
+    if steps is None:
+        steps = [{"label": "Deposit", "kind": "deposit", "percent": 30}, {"label": "Progress payment", "kind": "progress", "percent": 40}, {"label": "Final payment", "kind": "final", "percent": 30}]
+    if steps and (not isinstance(steps, list) or abs(sum(float(x.get("percent") or 0) for x in steps) - 100) > 0.01):
+        raise ApiError(400, "Payment step percentages must add up to 100")
+    contract = r["subtotal"]
+    name = text(c.body, "name", 120) or f"{r['cname']} — {r['number']}"
+    sd = pdate(c.body["start_date"], "Start date") if c.body.get("start_date") else None
+    pid = c.db.execute("INSERT INTO projects(name,customer_id,status,budget,notes,contract,start_date,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                       (name, r["customer_id"], "active", 0, f"From estimate {r['number']}", contract, sd, now())).lastrowid
+    left = contract
+    for i, x in enumerate(steps or []):
+        kind = x.get("kind") if x.get("kind") in MS_KINDS else "progress"
+        amt = left if i == len(steps) - 1 else round(contract * float(x["percent"]) / 100)
+        left -= amt
+        c.db.execute("INSERT INTO job_milestones(project_id,label,kind,amount,sort,created_at) VALUES(?,?,?,?,?,?)", (pid, text(x, "label", 120) or kind.title(), kind, amt, i + 1, now()))
+    c.db.execute("UPDATE estimates SET project_id=?, status='accepted' WHERE id=?", (pid, r["id"]))
+    audit(c.db, c.user, "estimate_to_job", "project", pid, r["number"])
+    return {"project_id": pid}
+
+
 PAY_METHODS = ("check", "transfer", "cash")
 
 
@@ -2585,7 +2829,15 @@ def r_labor(c):
     method = c.body.get("method") or "check"
     if method not in PAY_METHODS:
         raise ApiError(400, "Pay by check, transfer or cash")
-    worker = need(c.body, "worker", "Worker name")
+    wid = c.body.get("worker_id") or None
+    if wid:
+        w = c.db.execute("SELECT id, name FROM contacts WHERE id=? AND kind='vendor'", (wid,)).fetchone()
+        if not w:
+            raise ApiError(400, "Worker not found")
+        worker = w["name"]
+    else:
+        worker = need(c.body, "worker", "Worker name")
+        wid = find_or_make_worker(c.db, worker)
     wages = code_account(c.db, "6055", "Job Labor Wages", "expense", "opex")
     pay_id = c.body.get("pay_account_id")
     if method == "cash":
@@ -2598,7 +2850,7 @@ def r_labor(c):
         if not r:
             raise ApiError(400, "No bank account")
         pay_id = r["id"]
-    body = {"date": c.body.get("date") or today_s(), "amount": need(c.body, "amount", "Amount"), "payee": worker, "account_id": wages, "pay_account_id": pay_id,
+    body = {"date": c.body.get("date") or today_s(), "amount": need(c.body, "amount", "Amount"), "payee": worker, "vendor_id": wid, "account_id": wages, "pay_account_id": pay_id,
             "reference": method.title(), "memo": text(c.body, "memo", 300) or "Paid for this job", "project_id": job_row(c.db, c.p["id"])["id"]}
     eid = create_expense(c.db, body, c.user["id"])
     c.db.execute("UPDATE expenses SET pay_method=? WHERE id=?", (method, eid))
@@ -3027,7 +3279,7 @@ def r_estimate_get(c):
     p = json.loads(r["payload"])
     b = build_invoice(c.db, dict(p, issue_date=r["issue_date"], due_date=r["expiry_date"]))
     d = {k: r[k] for k in r.keys() if k not in ("payload", "subtotal", "tax", "total", "status")}
-    d.update(status=est_status(r, today_s()), raw_status=r["status"], subtotal=D(r["subtotal"]), tax=D(r["tax"]), total=D(r["total"]), tax_rate=b["rate"], project_id=p.get("project_id"),
+    d.update(status=est_status(r, today_s()), raw_status=r["status"], subtotal=D(r["subtotal"]), tax=D(r["tax"]), total=D(r["total"]), tax_rate=b["rate"], project_id=p.get("project_id"), job_id=r["project_id"],
              items=[{"description": i[0], "qty": i[1], "unit_price": i[2], "amount": D(i[3]), "taxable": bool(i[4]), "account_id": i[5], "item_id": i[6]} for i in b["items"]])
     return d
 
@@ -4286,7 +4538,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(403, "Admin access required")
             if role == "write" and user["role"] == "viewer":
                 raise ApiError(403, "Your role is read-only")
-            ctx = Ctx(db, user, body, parse_qs(u.query), params, self.client_address[0], reg, book)
+            ctx = Ctx(db, user, body, parse_qs(u.query), params, client_ip(self), reg, book)
             try:
                 if method != "GET" and db is not None:
                     db.execute("BEGIN IMMEDIATE")
@@ -4323,6 +4575,63 @@ class Handler(BaseHTTPRequestHandler):
             for conn in (db, reg):
                 if conn is not None:
                     conn.close()
+
+
+# ---- year-end package for the accountant (one Excel workbook)
+
+def sub_ctx(c, **q):
+    return Ctx(c.db, c.user, {}, {k: [v] for k, v in q.items()}, {}, c.ip, c.reg, c.book)
+
+
+def report_sheet(rep):
+    cols = rep["columns"]
+    out = [[rep["title"]], [rep.get("subtitle") or ""], [], [x["label"] for x in cols]]
+    for r in rep["rows"]:
+        out.append([r.get(x["key"], "") if r.get(x["key"]) is not None else "" for x in cols])
+    return out
+
+
+@route("GET", "/api/export/year-end", "write")
+def r_year_end(c):
+    from bookkeeping import xlsx
+    yr = int(c.qs("year") or date.today().year)
+    if not 2000 <= yr <= 2100:
+        raise ApiError(400, "Pick a valid year")
+    s, e = f"{yr}-01-01", f"{yr}-12-31"
+    co = c.db.execute("SELECT * FROM company WHERE id=1").fetchone()
+    sheets = []
+    rep = lambda fn, **q: report_sheet(fn(sub_ctx(c, **q)))
+    pnl = rep_pnl(sub_ctx(c, start=s, end=e))
+    summary = [["Year-end package", yr], ["Company", co["name"] if co else c.book["name"]], ["Period", f"{s} to {e}"], ["Prepared", today_s()], [],
+               ["Sheet", "What it is"], ["Profit and Loss", "Income and expenses for the year"], ["Balance Sheet", f"Position as of {e}"], ["Trial Balance", f"All accounts as of {e}"],
+               ["AR Aging", "Who owes the company, as of year end"], ["AP Aging", "What the company owes, as of year end"], ["Sales Tax", "Sales tax collected and owed"], ["1099 Workers", "Payments to contractors and who needs a 1099-NEC"],
+               ["Worker Payments", "Every payment to a worker, with job and method (check / transfer / cash)"], ["Jobs", "Each job: contract, billed, collected, cost, profit"], ["Journal", "Every journal line in the year"]]
+    sheets.append(("Summary", summary))
+    sheets.append(("Profit and Loss", report_sheet(pnl)))
+    sheets.append(("Balance Sheet", rep(rep_bs, end=e)))
+    sheets.append(("Trial Balance", rep(rep_tb, end=e)))
+    sheets.append(("AR Aging", rep(rep_ar, end=e)))
+    sheets.append(("AP Aging", rep(rep_ap, end=e)))
+    sheets.append(("Sales Tax", rep(rep_stax, start=s, end=e)))
+    sheets.append(("1099 Workers", rep(rep_1099, year=str(yr))))
+    wp = [["Date", "Worker", "Job", "How paid", "Amount", "Status", "Note"]]
+    for x in c.db.execute("SELECT x.date, COALESCE(v.name, x.payee, '') AS who, COALESCE(p.name,'') AS job, COALESCE(x.pay_method, a.subtype) AS how, x.amount, x.voided, COALESCE(x.memo,'') AS memo "
+                          "FROM expenses x LEFT JOIN contacts v ON v.id=x.vendor_id LEFT JOIN projects p ON p.id=x.project_id JOIN accounts a ON a.id=x.pay_account_id "
+                          "WHERE (x.pay_method IS NOT NULL OR v.is_1099=1) AND x.date BETWEEN ? AND ? ORDER BY who COLLATE NOCASE, x.date", (s, e)).fetchall():
+        wp.append([x["date"], x["who"], x["job"], x["how"], D(x["amount"]), "voided" if x["voided"] else "", x["memo"]])
+    sheets.append(("Worker Payments", wp))
+    jb = [["Job", "Customer", "Status", "Contract", "Billed", "Collected", "Owed by customer", "Costs", "Paid to workers", "Profit so far"]]
+    for r in c.db.execute("SELECT p.*, c.name AS cname FROM projects p LEFT JOIN contacts c ON c.id=p.customer_id ORDER BY p.name COLLATE NOCASE").fetchall():
+        st = project_stats(c.db, r["id"])
+        jb.append([r["name"], r["cname"] or "", r["status"], st["contract"], st["billed"], st["collected"], st["owed_by_customer"], st["cost"], st["labor_cost"], st["profit"]])
+    sheets.append(("Jobs", jb))
+    jr = [["Entry", "Date", "Source", "Description", "Account code", "Account", "Debit", "Credit"]]
+    for r in bookkeeping_records(sub_ctx(c, start=s, end=e)):
+        for l in r["lines"]:
+            jr.append([r["id"], r["date"], r["source"], r["memo"], l["code"], l["name"], l["debit"], l["credit"]])
+    sheets.append(("Journal", jr))
+    audit(c.db, c.user, "export_year_end", "company", 1, str(yr))
+    return Raw(xlsx(sheets), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"year-end-{yr}.xlsx")
 
 
 def maintenance_loop():

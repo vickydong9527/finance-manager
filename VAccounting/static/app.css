@@ -226,3 +226,14 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--text); }
 .bookswitch select:hover { border-color: #5fc2a2; }
 .nw-group + .nw-group { margin-top: 10px; } .nw-title { font-size: 12px; margin-bottom: 2px; }
 .num.pos { color: var(--accent); font-weight: 600; }
+
+/* phone receipt entry */
+.snap { max-width: 480px; }
+.snap .f input, .snap .f select { min-height: 48px; font-size: 17px; }
+.snap-amount { font-size: 28px !important; font-weight: 600; }
+.snap-photo { display: flex; align-items: center; justify-content: center; min-height: 84px; border: 2px dashed var(--rule); border-radius: var(--radius); background: #fff; font-weight: 600; cursor: pointer; }
+.snap-photo input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.snap-go { min-height: 54px; font-size: 18px; justify-content: center; width: 100%; }
+.snap-recent { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid var(--rule); }
+.lang-switch { margin: 0 0 8px; display: flex; gap: 6px; } .lang-switch button { flex: 1; padding: 5px 0; border-radius: 6px; border: 1px solid rgba(255,255,255,.25); background: transparent; color: inherit; cursor: pointer; font-size: 12px; }
+.lang-switch button.on { background: rgba(255,255,255,.18); font-weight: 600; }

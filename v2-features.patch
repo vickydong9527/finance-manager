@@ -1,0 +1,2455 @@
+diff --git a/VAccounting/Caddyfile b/VAccounting/Caddyfile
+new file mode 100644
+index 0000000..991d863
+--- /dev/null
++++ b/VAccounting/Caddyfile
+@@ -0,0 +1,6 @@
++# HTTPS reverse proxy. Caddy gets and renews the certificate by itself.
++# Set DOMAIN in a file named .env next to docker-compose.https.yml, e.g.  DOMAIN=books.example.com
++{$DOMAIN} {
++	encode gzip
++	reverse_proxy vaccounting:8000
++}
+diff --git a/VAccounting/DEPLOY.md b/VAccounting/DEPLOY.md
+new file mode 100644
+index 0000000..8bb68e5
+--- /dev/null
++++ b/VAccounting/DEPLOY.md
+@@ -0,0 +1,49 @@
++# 手机和远程访问(安全版)
++
++账本里是真实的财务数据。**不要不加 HTTPS 就放到公网上。** 下面两种方式,推荐方式 A。
++
++## 方式 A:Tailscale(推荐,不对公网开放)
++
++最简单也最安全:只有你和你授权的人的手机/电脑能连上,公网上没人看得到。
++
++1. 在放账本的电脑(或小服务器)上装 [Tailscale](https://tailscale.com),手机上也装,用同一个账号登录。
++2. 在那台电脑上启动账本,监听所有网卡:
++   ```bash
++   python3 server.py --host 0.0.0.0
++   ```
++3. 手机浏览器打开 `http://<那台电脑的 Tailscale 名字或 100.x.x.x 地址>:8000`。
++4. 想要 HTTPS 和更好看的地址:在那台电脑上运行 `tailscale serve --bg 8000`,然后用它给的 `https://....ts.net` 地址访问。这时请设置环境变量 `VACCOUNTING_SECURE_COOKIE=1`。
++
++## 方式 B:云服务器 + 自己的域名(自动 HTTPS)
++
++适合想让员工或会计也能随时登录。
++
++1. 租一台最小的云服务器(Linux,1 GB 内存够用),装好 Docker。
++2. 买一个域名,把它指向这台服务器的 IP(A 记录)。
++3. 把项目文件夹传到服务器上,在里面运行:
++   ```bash
++   echo "DOMAIN=books.你的域名.com" > .env
++   docker compose -f docker-compose.https.yml up -d --build
++   ```
++   证书由 Caddy 自动申请和续期。账本本身不对公网开放,只有 Caddy 能访问它。
++4. 打开 `https://books.你的域名.com`,创建登录账号。
++
++安全清单:
++- 登录密码要长(12 位以上),每个人单独一个账号;员工只给“查看者”或“会计”角色。
++- 服务器只开 80 和 443 端口;系统保持更新。
++- 服务器每天自动备份到 `/data/backups`(保留 14 份),但那和账本在同一台机器上。**每月在“设置 → 数据”里下载一份备份,放在别的地方。**
++- 登录失败 5 次会暂时锁定;方式 B 已经开启“使用真实访问 IP”,所以不会误伤所有人。
++
++## 把网页放到手机主屏幕
++
++- iPhone:Safari 打开账本 → 分享 → “添加到主屏幕”。
++- Android:Chrome 打开账本 → 菜单 → “添加到主屏幕”。
++
++打开后直接进入“拍收据”页:拍照、填金额、选工程单,几秒钟记完一笔。
++
++## 升级
++
++```bash
++git pull
++docker compose -f docker-compose.https.yml up -d --build   # 数据在 volume 里,不会丢
++```
+diff --git a/VAccounting/README.md b/VAccounting/README.md
+index 3ed4d9d..96cb8df 100644
+--- a/VAccounting/README.md
++++ b/VAccounting/README.md
+@@ -91,6 +91,17 @@ tests_ui.py       浏览器冒烟测试（需要 playwright）：所有页面和
+    - **按单给工人付钱**：支票 / 转账 / 现金（现金从现金抽屉扣），记入这一单的成本，同时算进首页“工资”；作废后自动从成本中扣除；
+    - 首页有“Jobs in progress”：每单合同、已开票、已收、成本；成本超预算会提醒。
+    - 说明：这里只**记录**给工人的钱，不计算代扣税，也不申报 941 / W-2 / 1099；请交给会计或工资服务处理。
++### 新增:工人 / 变更单 / 打印 / 手机 / 中文 / 年底打包
++
++1. **工人和 1099**(菜单:开销 → Workers & 1099):每个工人一份档案(电话、地址、SSN/EIN、类型、W-9 是否已收和日期)。在工程单里按单给工人付钱(支票、转账、现金)时,系统自动归到这个人名下;每人每年的付款合计(现金单独列出)实时累计,到 $500 提醒,到 $600 标为“需要报 1099-NEC”,缺 W-9/税号时标红;公司类型(corporation)标为通常免报。信用卡付款不计入(由刷卡公司报)。1099 报表也带上 W-9 状态和现金部分。**只记录事实,不代为申报 1099 / W-2 / 941。**
++2. **变更单**(工程单页):客户加活或减活就记一条(原因、金额、日期,金额可为负),已批准的自动调整合同总额并保留原合同金额;“等客户确认”的不影响合同,确认后一键生效;可同时加一个收款步骤。删除变更会退回合同金额(不会低于已开票金额)。
++3. **打印/发给客户**:发票页的 Print / PDF 现在带公司抬头,并在发票下方附“工程摘要”(原合同、变更、合同总额、累计已开票、已收、还没开票、被扣保留金)。工程单页新增 **Job statement**:给客户的对账单(合同与变更、收款计划、已付、现在应付)。用浏览器“打印 → 另存为 PDF”即可。
++4. **估价单一键转工程单**:估价单页 **Create job**,按报价金额建工程单并生成收款计划(30/40/30、50/50、三等分,或以后再加)。
++5. **手机拍照记账**(菜单:Snap a receipt):拍收据、填金额、选类别/付款账户/工程单,几秒钟记完;照片自动压缩并附到这笔支出上。可“添加到手机主屏幕”(见 DEPLOY.md)。
++6. **中文界面**:侧边栏底部 English / 中文 切换。菜单、按钮、表头、报表、提示、空状态都已翻译;你自己录的客户名、备注、科目自定义名称保持原样;少数服务器返回的英文报错不翻译。要补翻译,编辑 `static/i18n-zh.js` 里的 `"English": "中文"` 即可。
++7. **手机和远程访问**:见 `DEPLOY.md`(Tailscale 或 Caddy 自动 HTTPS);新增环境变量 `VACCOUNTING_TRUST_PROXY=1`(在 HTTPS 代理后面使用真实访问 IP)。
++8. **年底打包给会计**(Workers 页或 Reports 页):一个 Excel,含利润表、资产负债表、试算平衡表、应收/应付账龄、销售税、1099 名单、工人付款明细、各工程单汇总、全年日记账。
++
+ 7. 报表：Product Margins（各商品收入、成本、毛利率）、Inventory（库存估值并与总账库存科目核对，差额应为 0）、Projects。
+ 
+ ## 现金收入怎么记（老板查账用）
+diff --git a/VAccounting/bookkeeping.py b/VAccounting/bookkeeping.py
+index 1d84636..bee05c0 100644
+--- a/VAccounting/bookkeeping.py
++++ b/VAccounting/bookkeeping.py
+@@ -3,6 +3,7 @@ import io
+ import zipfile
+ import xml.etree.ElementTree as ET
+ import re
++from xml.sax.saxutils import escape as _esc
+ 
+ NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+ 
+@@ -11,7 +12,7 @@ def xlsx(sheets):
+     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+         z.writestr('[Content_Types].xml', '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + ''.join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' for i in range(1,len(sheets)+1)) + '</Types>')
+         z.writestr('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+-        z.writestr('xl/workbook.xml', f'<workbook xmlns="{NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + ''.join(f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>' for i,(name,_) in enumerate(sheets,1)) + '</sheets></workbook>')
++        z.writestr('xl/workbook.xml', f'<workbook xmlns="{NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + ''.join(f'<sheet name="{_esc(re.sub(r"[][:*?/\\\\]", " ", name))[:31]}" sheetId="{i}" r:id="rId{i}"/>' for i,(name,_) in enumerate(sheets,1)) + '</sheets></workbook>')
+         z.writestr('xl/_rels/workbook.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + ''.join(f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>' for i in range(1,len(sheets)+1)) + '</Relationships>')
+         for i,(_,records) in enumerate(sheets,1):
+             root=ET.Element('worksheet', xmlns=NS)
+diff --git a/VAccounting/docker-compose.https.yml b/VAccounting/docker-compose.https.yml
+new file mode 100644
+index 0000000..290cdc2
+--- /dev/null
++++ b/VAccounting/docker-compose.https.yml
+@@ -0,0 +1,30 @@
++# Run on a small server with a domain name pointing at it:
++#   echo "DOMAIN=books.example.com" > .env
++#   docker compose -f docker-compose.https.yml up -d --build
++services:
++  vaccounting:
++    build: .
++    expose:
++      - "8000"                       # not published to the internet; only Caddy can reach it
++    volumes:
++      - vaccounting-data:/data       # database and daily backups live here
++    environment:
++      VACCOUNTING_SECURE_COOKIE: "1" # login cookie only travels over HTTPS
++      VACCOUNTING_TRUST_PROXY: "1"   # use the visitor's real IP (from Caddy) for login-attempt limits
++    restart: unless-stopped
++  caddy:
++    image: caddy:2
++    ports:
++      - "80:80"
++      - "443:443"
++    environment:
++      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
++    volumes:
++      - ./Caddyfile:/etc/caddy/Caddyfile:ro
++      - caddy-data:/data
++    depends_on:
++      - vaccounting
++    restart: unless-stopped
++volumes:
++  vaccounting-data:
++  caddy-data:
+diff --git a/VAccounting/server.py b/VAccounting/server.py
+index e4224dd..3e33041 100644
+--- a/VAccounting/server.py
++++ b/VAccounting/server.py
+@@ -42,6 +42,15 @@ STATIC = BASE / "static"
+ SESSION_TTL = 7 * 24 * 3600
+ COOKIE = "vaccounting_session"
+ SECURE_COOKIE = os.environ.get("VACCOUNTING_SECURE_COOKIE") == "1"  # set when served over HTTPS
++TRUST_PROXY = os.environ.get("VACCOUNTING_TRUST_PROXY") == "1"      # set only when a reverse proxy (Caddy/nginx) is in front
++
++
++def client_ip(h):
++    if TRUST_PROXY:
++        f = (h.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
++        if f:
++            return f[:64]
++    return h.client_address[0]
+ VERBOSE = False
+ 
+ # --------------------------------------------------------------------------- schema
+@@ -132,6 +141,9 @@ CREATE TABLE IF NOT EXISTS job_milestones(
+   amount INTEGER NOT NULL, due_date TEXT, invoice_id INTEGER, sort INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS job_progress(
+   id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), date TEXT NOT NULL, percent REAL NOT NULL, note TEXT, created_at TEXT NOT NULL);
++CREATE TABLE IF NOT EXISTS job_changes(
++  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), date TEXT NOT NULL, label TEXT NOT NULL, reason TEXT,
++  amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'approved', created_by INTEGER, created_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS recurring(
+   id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('invoice','bill')), name TEXT, frequency TEXT NOT NULL,
+   start_date TEXT NOT NULL, next_date TEXT NOT NULL, end_date TEXT, runs INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+@@ -280,7 +292,7 @@ def migrate(db):
+                           ("invoices", "project_id", "INTEGER"), ("bills", "project_id", "INTEGER"), ("expenses", "project_id", "INTEGER"),
+                           ("contacts", "tax_rate_id", "INTEGER"),
+                           ("projects", "contract", "INTEGER NOT NULL DEFAULT 0"), ("projects", "start_date", "TEXT"), ("projects", "end_date", "TEXT"),
+-                          ("projects", "retainage_pct", "REAL NOT NULL DEFAULT 0"), ("projects", "address", "TEXT"), ("expenses", "pay_method", "TEXT"), ("company", "kind", "TEXT NOT NULL DEFAULT 'business'")]:
++                          ("projects", "retainage_pct", "REAL NOT NULL DEFAULT 0"), ("projects", "address", "TEXT"), ("expenses", "pay_method", "TEXT"), ("contacts", "w9_on_file", "INTEGER NOT NULL DEFAULT 0"), ("contacts", "w9_date", "TEXT"), ("contacts", "entity_type", "TEXT NOT NULL DEFAULT 'individual'"), ("estimates", "project_id", "INTEGER"), ("company", "kind", "TEXT NOT NULL DEFAULT 'business'")]:
+         if col not in {r[1] for r in db.execute(f"PRAGMA table_info({tbl})")}:
+             db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
+     co = db.execute("SELECT kind FROM company").fetchone()
+@@ -1328,7 +1340,21 @@ def invoice_detail(db, iid):
+ 
+ @route("GET", "/api/invoices/:id")
+ def r_invoice_get(c):
+-    return invoice_detail(c.db, c.p["id"])
++    d = invoice_detail(c.db, c.p["id"])
++    if d.get("project_id"):
++        d["job"] = job_summary(c.db, d["project_id"])
++    d["company"] = company_out(c.db)
++    return d
++
++
++def job_summary(db, pid):
++    r = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
++    if not r:
++        return None
++    st = project_stats(db, pid)
++    chg = db.execute("SELECT COALESCE(SUM(amount),0) FROM job_changes WHERE project_id=? AND status='approved'", (pid,)).fetchone()[0]
++    return {"id": r["id"], "name": r["name"], "address": r["address"], "contract": st["contract"], "original_contract": D(r["contract"] - chg), "changes": D(chg), "billed": st["billed"], "collected": st["collected"],
++            "owed": st["owed_by_customer"], "to_bill": st["to_bill"], "percent": st["percent_complete"], "retainage_held": st["retainage_held"], "retainage_pct": r["retainage_pct"]}
+ 
+ 
+ @route("POST", "/api/invoices", "write")
+@@ -1762,6 +1788,32 @@ def rep_ledger(c):
+                         {"key": "debit", "label": "Debit", "type": "money"}, {"key": "credit", "label": "Credit", "type": "money"}, {"key": "balance", "label": "Balance", "type": "money"}], "rows": out}
+ 
+ 
++def vendor_paid(db, vid, s, e):
++    """(total paid, paid in cash) to a vendor/worker in the period; credit-card payments are excluded (the card company reports those on 1099-K)."""
++    bp = db.execute("SELECT COALESCE(SUM(p.amount),0), COALESCE(SUM(CASE WHEN a.subtype='cash' THEN p.amount ELSE 0 END),0) FROM payments p JOIN bills b ON b.id=p.doc_id JOIN accounts a ON a.id=p.account_id "
++                    "WHERE p.kind='bill' AND p.voided=0 AND b.vendor_id=? AND p.date BETWEEN ? AND ? AND a.subtype<>'creditcard'", (vid, s, e)).fetchone()
++    ex = db.execute("SELECT COALESCE(SUM(x.amount),0), COALESCE(SUM(CASE WHEN a.subtype='cash' THEN x.amount ELSE 0 END),0) FROM expenses x JOIN accounts a ON a.id=x.pay_account_id "
++                    "WHERE x.voided=0 AND x.vendor_id=? AND x.date BETWEEN ? AND ? AND a.subtype<>'creditcard'", (vid, s, e)).fetchone()
++    return bp[0] + ex[0], bp[1] + ex[1]
++
++
++ENTITY_TYPES = ("individual", "llc", "partnership", "corporation")
++
++
++def worker_status(v, total):
++    """Plain-language 1099 status for one worker."""
++    if v["entity_type"] == "corporation":
++        return "exempt"
++    if total >= 60000:
++        return "needs_w9" if (not v["w9_on_file"] or not (v["tax_id"] or "").strip()) else "file_1099"
++    if total >= 50000:
++        return "near"
++    return "ok"
++
++
++STATUS_TEXT = {"exempt": "Corporation: usually no 1099 needed", "file_1099": "File a 1099-NEC", "needs_w9": "Reportable, but W-9 / TIN is missing", "near": "Close to $600", "ok": "Below $600"}
++
++
+ @route("GET", "/api/reports/1099")
+ def rep_1099(c):
+     yr = int(c.qs("year") or date.today().year)
+@@ -1769,15 +1821,114 @@ def rep_1099(c):
+     vs = c.db.execute("SELECT * FROM contacts WHERE kind='vendor' AND is_1099=1 ORDER BY name COLLATE NOCASE").fetchall()
+     out = []
+     for v in vs:
+-        bp = c.db.execute("SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN bills b ON b.id=p.doc_id JOIN accounts a ON a.id=p.account_id "
+-                          "WHERE p.kind='bill' AND p.voided=0 AND b.vendor_id=? AND p.date BETWEEN ? AND ? AND a.subtype<>'creditcard'", (v["id"], s, e)).fetchone()[0]
+-        ex = c.db.execute("SELECT COALESCE(SUM(x.amount),0) FROM expenses x JOIN accounts a ON a.id=x.pay_account_id WHERE x.voided=0 AND x.vendor_id=? AND x.date BETWEEN ? AND ? AND a.subtype<>'creditcard'", (v["id"], s, e)).fetchone()[0]
+-        tot = bp + ex
+-        out.append({"label": v["name"], "tax_id": v["tax_id"] or "Missing", "address": v["address"] or "", "city": v["city"] or "", "state": v["state"] or "", "zip": v["zip"] or "",
+-                    "total": D(tot), "flag": "Reportable (≥ $600)" if tot >= 60000 else "Below threshold", "_k": "item"})
+-    return {"title": f"1099 Vendor Payments — {yr}", "subtitle": "Vendors flagged as 1099 contractors. Payments by credit card are excluded (reported by the card processor on 1099-K).",
+-            "columns": [{"key": "label", "label": "Vendor"}, {"key": "tax_id", "label": "TIN"}, {"key": "address", "label": "Address"}, {"key": "city", "label": "City"}, {"key": "state", "label": "State"},
+-                        {"key": "zip", "label": "ZIP"}, {"key": "total", "label": "Paid in year", "type": "money"}, {"key": "flag", "label": "Status"}], "rows": out}
++        tot, cash = vendor_paid(c.db, v["id"], s, e)
++        st = worker_status(v, tot)
++        out.append({"label": v["name"], "tax_id": v["tax_id"] or "Missing", "w9": "Yes" if v["w9_on_file"] else "No", "entity": v["entity_type"], "address": v["address"] or "", "city": v["city"] or "", "state": v["state"] or "", "zip": v["zip"] or "",
++                    "total": D(tot), "cash": D(cash), "flag": "Reportable (≥ $600)" if tot >= 60000 and st != "exempt" else ("Exempt (corporation)" if st == "exempt" and tot >= 60000 else "Below threshold"), "status": st, "_k": "item"})
++    return {"title": f"1099 Vendor Payments — {yr}", "subtitle": "Vendors and workers flagged as 1099 contractors. Payments by credit card are excluded (reported by the card processor on 1099-K).",
++            "columns": [{"key": "label", "label": "Vendor"}, {"key": "tax_id", "label": "TIN"}, {"key": "w9", "label": "W-9 on file"}, {"key": "entity", "label": "Type"}, {"key": "address", "label": "Address"}, {"key": "city", "label": "City"}, {"key": "state", "label": "State"},
++                        {"key": "zip", "label": "ZIP"}, {"key": "total", "label": "Paid in year", "type": "money"}, {"key": "cash", "label": "Of which cash", "type": "money"}, {"key": "flag", "label": "Status"}], "rows": out}
++
++
++# ---- workers (independent contractors): profile, W-9 tracking, yearly totals, 1099 list
++
++def mask_tin(t):
++    t = (t or "").strip()
++    return ("•••-••-" + t[-4:]) if len(t) >= 4 else ("" if not t else "••••")
++
++
++def can_see_tin(c):
++    return (c.user or {}).get("role") != "viewer"
++
++
++def worker_fields(b, partial=False):
++    name = need(b, "name", "Worker name")
++    et = b.get("entity_type") or "individual"
++    if et not in ENTITY_TYPES:
++        raise ApiError(400, "Type must be individual, LLC, partnership or corporation")
++    w9d = pdate(b["w9_date"], "W-9 date") if b.get("w9_date") else None
++    email = text(b, "email", 120)
++    if email and not valid_email(email):
++        raise ApiError(400, "Enter a valid email address")
++    return {"name": name, "email": email, "phone": text(b, "phone", 40), "address": text(b, "address", 200), "city": text(b, "city", 80), "state": text(b, "state", 20), "zip": text(b, "zip", 20),
++            "tax_id": text(b, "tax_id", 20), "notes": text(b, "notes", 300), "entity_type": et, "w9_on_file": 1 if b.get("w9_on_file") else 0, "w9_date": w9d}
++
++
++@route("GET", "/api/workers")
++def r_workers(c):
++    yr = int(c.qs("year") or date.today().year)
++    s, e = f"{yr}-01-01", f"{yr}-12-31"
++    show = can_see_tin(c)
++    out = []
++    for v in c.db.execute("SELECT * FROM contacts WHERE kind='vendor' AND is_1099=1 AND active=1 ORDER BY name COLLATE NOCASE").fetchall():
++        tot, cash = vendor_paid(c.db, v["id"], s, e)
++        st = worker_status(v, tot)
++        jobs = c.db.execute("SELECT COUNT(DISTINCT project_id) FROM expenses WHERE vendor_id=? AND voided=0 AND project_id IS NOT NULL AND date BETWEEN ? AND ?", (v["id"], s, e)).fetchone()[0]
++        last = c.db.execute("SELECT MAX(date) FROM expenses WHERE vendor_id=? AND voided=0", (v["id"],)).fetchone()[0]
++        out.append({"id": v["id"], "name": v["name"], "phone": v["phone"], "tin": (v["tax_id"] or "") if show else mask_tin(v["tax_id"]), "has_tin": bool((v["tax_id"] or "").strip()), "w9_on_file": bool(v["w9_on_file"]), "w9_date": v["w9_date"],
++                    "entity_type": v["entity_type"], "paid": D(tot), "cash": D(cash), "jobs": jobs, "last_paid": last, "status": st, "status_text": STATUS_TEXT[st]})
++    n_file = sum(1 for w in out if w["status"] == "file_1099")
++    n_missing = sum(1 for w in out if w["status"] == "needs_w9" or (not w["w9_on_file"] and w["paid"] > 0 and w["entity_type"] != "corporation"))
++    return {"year": yr, "workers": out, "summary": {"count": len(out), "to_file": n_file + sum(1 for w in out if w["status"] == "needs_w9"), "missing_w9": n_missing, "total_paid": round(sum(w["paid"] for w in out), 2)}}
++
++
++@route("POST", "/api/workers", "write")
++def r_worker_new(c):
++    f = worker_fields(c.body)
++    if c.db.execute("SELECT 1 FROM contacts WHERE kind='vendor' AND name=? COLLATE NOCASE", (f["name"],)).fetchone():
++        raise ApiError(409, "A vendor or worker with that name already exists")
++    cur = c.db.execute("INSERT INTO contacts(kind,name,email,phone,address,city,state,zip,tax_id,notes,terms_days,is_1099,entity_type,w9_on_file,w9_date,created_at) VALUES('vendor',?,?,?,?,?,?,?,?,?,0,1,?,?,?,?)",
++                       (f["name"], f["email"], f["phone"], f["address"], f["city"], f["state"], f["zip"], f["tax_id"], f["notes"], f["entity_type"], f["w9_on_file"], f["w9_date"], now()))
++    audit(c.db, c.user, "worker_create", "contact", cur.lastrowid, f["name"])
++    return {"id": cur.lastrowid}
++
++
++@route("PUT", "/api/workers/:id", "write")
++def r_worker_upd(c):
++    r = c.db.execute("SELECT * FROM contacts WHERE id=? AND kind='vendor'", (c.p["id"],)).fetchone()
++    if not r:
++        raise ApiError(404, "Worker not found")
++    f = worker_fields(c.body)
++    if f["name"].lower() != r["name"].lower() and c.db.execute("SELECT 1 FROM contacts WHERE kind='vendor' AND name=? COLLATE NOCASE AND id<>?", (f["name"], r["id"])).fetchone():
++        raise ApiError(409, "A vendor or worker with that name already exists")
++    c.db.execute("UPDATE contacts SET name=?,email=?,phone=?,address=?,city=?,state=?,zip=?,tax_id=?,notes=?,entity_type=?,w9_on_file=?,w9_date=?,is_1099=1 WHERE id=?",
++                 (f["name"], f["email"], f["phone"], f["address"], f["city"], f["state"], f["zip"], f["tax_id"], f["notes"], f["entity_type"], f["w9_on_file"], f["w9_date"], r["id"]))
++    audit(c.db, c.user, "worker_update", "contact", r["id"], f["name"])
++    return {"ok": True}
++
++
++@route("GET", "/api/workers/:id")
++def r_worker_get(c):
++    v = c.db.execute("SELECT * FROM contacts WHERE id=? AND kind='vendor'", (c.p["id"],)).fetchone()
++    if not v:
++        raise ApiError(404, "Worker not found")
++    yr = int(c.qs("year") or date.today().year)
++    s, e = f"{yr}-01-01", f"{yr}-12-31"
++    tot, cash = vendor_paid(c.db, v["id"], s, e)
++    st = worker_status(v, tot)
++    pays = rows(c.db.execute("SELECT x.id, x.date, x.amount, x.pay_method, x.memo, x.voided, x.project_id, p.name AS project_name, a.subtype AS pay_type FROM expenses x LEFT JOIN projects p ON p.id=x.project_id JOIN accounts a ON a.id=x.pay_account_id "
++                             "WHERE x.vendor_id=? AND x.date BETWEEN ? AND ? ORDER BY x.date DESC, x.id DESC", (v["id"], s, e)))
++    for x in pays:
++        x["amount"] = D(x["amount"])
++        x["method"] = x["pay_method"] or ("credit card" if x["pay_type"] == "creditcard" else x["pay_type"])
++    by_job = {}
++    for x in pays:
++        if not x["voided"]:
++            k = x["project_name"] or "(not tied to a job)"
++            by_job[k] = round(by_job.get(k, 0) + x["amount"], 2)
++    d = {k: v[k] for k in ("id", "name", "email", "phone", "address", "city", "state", "zip", "notes", "entity_type", "w9_date")}
++    d.update(w9_on_file=bool(v["w9_on_file"]), tin=(v["tax_id"] or "") if can_see_tin(c) else mask_tin(v["tax_id"]), year=yr, paid=D(tot), cash=D(cash), status=st, status_text=STATUS_TEXT[st],
++             payments=pays, by_job=[{"job": k, "amount": a} for k, a in sorted(by_job.items(), key=lambda kv: -kv[1])])
++    return d
++
++
++def find_or_make_worker(db, name):
++    r = db.execute("SELECT id, is_1099 FROM contacts WHERE kind='vendor' AND name=? COLLATE NOCASE", (name,)).fetchone()
++    if r:
++        if not r["is_1099"]:
++            db.execute("UPDATE contacts SET is_1099=1 WHERE id=?", (r["id"],))
++        return r["id"]
++    return db.execute("INSERT INTO contacts(kind,name,terms_days,is_1099,entity_type,created_at) VALUES('vendor',?,0,1,'individual',?)", (name, now())).lastrowid
+ 
+ 
+ # ---- banking: statement import, matching, reconciliation
+@@ -2493,6 +2644,13 @@ def r_project_get(c):
+     d["milestones"] = ms
+     d["scheduled_total"] = round(sum(m["amount"] for m in ms), 2)
+     d["progress"] = rows(c.db.execute("SELECT * FROM job_progress WHERE project_id=? ORDER BY date DESC, id DESC", (r["id"],)))
++    ch = rows(c.db.execute("SELECT * FROM job_changes WHERE project_id=? ORDER BY date DESC, id DESC", (r["id"],)))
++    for x in ch:
++        x["amount"] = D(x["amount"])
++    d["changes"] = ch
++    d["approved_changes"] = round(sum(x["amount"] for x in ch if x["status"] == "approved"), 2)
++    d["pending_changes"] = round(sum(x["amount"] for x in ch if x["status"] == "pending"), 2)
++    d["original_contract"] = round(d["contract"] - d["approved_changes"], 2)
+     return d
+ 
+ 
+@@ -2575,6 +2733,92 @@ def r_progress_del(c):
+     return {"ok": True}
+ 
+ 
++@route("POST", "/api/projects/:id/changes", "write")
++def r_change_new(c):
++    """Change order: the customer adds or removes work. Approved changes adjust the contract total and stay on record."""
++    job = job_row(c.db, c.p["id"])
++    amt = to_cents(need(c.body, "amount", "Amount"), allow_neg=True)
++    if amt == 0:
++        raise ApiError(400, "Amount cannot be zero (use a negative amount for removed work)")
++    status = "pending" if c.body.get("status") == "pending" else "approved"
++    label = need(c.body, "label", "What changed")
++    d = pdate(c.body.get("date") or today_s())
++    if status == "approved" and job["contract"] + amt < 0:
++        raise ApiError(400, "That change would make the contract negative")
++    cur = c.db.execute("INSERT INTO job_changes(project_id,date,label,reason,amount,status,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
++                       (job["id"], d, label, text(c.body, "reason", 400), amt, status, c.uid, now()))
++    if status == "approved":
++        c.db.execute("UPDATE projects SET contract=contract+? WHERE id=?", (amt, job["id"]))
++        if c.body.get("add_step") and amt > 0:
++            n = c.db.execute("SELECT COALESCE(MAX(sort),0)+1 FROM job_milestones WHERE project_id=?", (job["id"],)).fetchone()[0]
++            c.db.execute("INSERT INTO job_milestones(project_id,label,kind,amount,sort,created_at) VALUES(?,?,?,?,?,?)", (job["id"], f"Change order: {label}"[:120], "progress", amt, n, now()))
++    audit(c.db, c.user, "change_order", "project", job["id"], f"{label} {D(amt):+,.2f} ({status})")
++    return {"id": cur.lastrowid}
++
++
++@route("POST", "/api/changes/:id/approve", "write")
++def r_change_approve(c):
++    ch = c.db.execute("SELECT * FROM job_changes WHERE id=?", (c.p["id"],)).fetchone()
++    if not ch:
++        raise ApiError(404, "Change order not found")
++    if ch["status"] == "approved":
++        raise ApiError(409, "Already approved")
++    job = job_row(c.db, ch["project_id"])
++    if job["contract"] + ch["amount"] < 0:
++        raise ApiError(400, "That change would make the contract negative")
++    c.db.execute("UPDATE job_changes SET status='approved' WHERE id=?", (ch["id"],))
++    c.db.execute("UPDATE projects SET contract=contract+? WHERE id=?", (ch["amount"], job["id"]))
++    audit(c.db, c.user, "change_approve", "project", job["id"], ch["label"])
++    return {"ok": True}
++
++
++@route("DELETE", "/api/changes/:id", "write")
++def r_change_del(c):
++    ch = c.db.execute("SELECT * FROM job_changes WHERE id=?", (c.p["id"],)).fetchone()
++    if not ch:
++        raise ApiError(404, "Change order not found")
++    if ch["status"] == "approved":
++        job = job_row(c.db, ch["project_id"])
++        billed = c.db.execute("SELECT COALESCE(SUM(subtotal),0) FROM invoices WHERE project_id=? AND voided=0", (job["id"],)).fetchone()[0]
++        if job["contract"] - ch["amount"] < billed:
++            raise ApiError(409, "Removing this change would put the contract below what is already billed")
++        c.db.execute("UPDATE projects SET contract=contract-? WHERE id=?", (ch["amount"], job["id"]))
++    c.db.execute("DELETE FROM job_changes WHERE id=?", (ch["id"],))
++    audit(c.db, c.user, "change_delete", "project", ch["project_id"], ch["label"])
++    return {"ok": True}
++
++
++@route("POST", "/api/estimates/:id/to-job", "write")
++def r_estimate_to_job(c):
++    """Customer said yes: turn the estimate into a job with the contract amount and a payment schedule."""
++    r = c.db.execute("SELECT e.*, c.name AS cname FROM estimates e JOIN contacts c ON c.id=e.customer_id WHERE e.id=?", (c.p["id"],)).fetchone()
++    if not r:
++        raise ApiError(404, "Estimate not found")
++    if r["project_id"]:
++        raise ApiError(409, "This estimate already has a job")
++    if r["status"] in ("converted", "declined"):
++        raise ApiError(409, f"A {r['status']} estimate cannot become a job")
++    steps = c.body.get("steps")
++    if steps is None:
++        steps = [{"label": "Deposit", "kind": "deposit", "percent": 30}, {"label": "Progress payment", "kind": "progress", "percent": 40}, {"label": "Final payment", "kind": "final", "percent": 30}]
++    if steps and (not isinstance(steps, list) or abs(sum(float(x.get("percent") or 0) for x in steps) - 100) > 0.01):
++        raise ApiError(400, "Payment step percentages must add up to 100")
++    contract = r["subtotal"]
++    name = text(c.body, "name", 120) or f"{r['cname']} — {r['number']}"
++    sd = pdate(c.body["start_date"], "Start date") if c.body.get("start_date") else None
++    pid = c.db.execute("INSERT INTO projects(name,customer_id,status,budget,notes,contract,start_date,created_at) VALUES(?,?,?,?,?,?,?,?)",
++                       (name, r["customer_id"], "active", 0, f"From estimate {r['number']}", contract, sd, now())).lastrowid
++    left = contract
++    for i, x in enumerate(steps or []):
++        kind = x.get("kind") if x.get("kind") in MS_KINDS else "progress"
++        amt = left if i == len(steps) - 1 else round(contract * float(x["percent"]) / 100)
++        left -= amt
++        c.db.execute("INSERT INTO job_milestones(project_id,label,kind,amount,sort,created_at) VALUES(?,?,?,?,?,?)", (pid, text(x, "label", 120) or kind.title(), kind, amt, i + 1, now()))
++    c.db.execute("UPDATE estimates SET project_id=?, status='accepted' WHERE id=?", (pid, r["id"]))
++    audit(c.db, c.user, "estimate_to_job", "project", pid, r["number"])
++    return {"project_id": pid}
++
++
+ PAY_METHODS = ("check", "transfer", "cash")
+ 
+ 
+@@ -2585,7 +2829,15 @@ def r_labor(c):
+     method = c.body.get("method") or "check"
+     if method not in PAY_METHODS:
+         raise ApiError(400, "Pay by check, transfer or cash")
+-    worker = need(c.body, "worker", "Worker name")
++    wid = c.body.get("worker_id") or None
++    if wid:
++        w = c.db.execute("SELECT id, name FROM contacts WHERE id=? AND kind='vendor'", (wid,)).fetchone()
++        if not w:
++            raise ApiError(400, "Worker not found")
++        worker = w["name"]
++    else:
++        worker = need(c.body, "worker", "Worker name")
++        wid = find_or_make_worker(c.db, worker)
+     wages = code_account(c.db, "6055", "Job Labor Wages", "expense", "opex")
+     pay_id = c.body.get("pay_account_id")
+     if method == "cash":
+@@ -2598,7 +2850,7 @@ def r_labor(c):
+         if not r:
+             raise ApiError(400, "No bank account")
+         pay_id = r["id"]
+-    body = {"date": c.body.get("date") or today_s(), "amount": need(c.body, "amount", "Amount"), "payee": worker, "account_id": wages, "pay_account_id": pay_id,
++    body = {"date": c.body.get("date") or today_s(), "amount": need(c.body, "amount", "Amount"), "payee": worker, "vendor_id": wid, "account_id": wages, "pay_account_id": pay_id,
+             "reference": method.title(), "memo": text(c.body, "memo", 300) or "Paid for this job", "project_id": job_row(c.db, c.p["id"])["id"]}
+     eid = create_expense(c.db, body, c.user["id"])
+     c.db.execute("UPDATE expenses SET pay_method=? WHERE id=?", (method, eid))
+@@ -3027,7 +3279,7 @@ def r_estimate_get(c):
+     p = json.loads(r["payload"])
+     b = build_invoice(c.db, dict(p, issue_date=r["issue_date"], due_date=r["expiry_date"]))
+     d = {k: r[k] for k in r.keys() if k not in ("payload", "subtotal", "tax", "total", "status")}
+-    d.update(status=est_status(r, today_s()), raw_status=r["status"], subtotal=D(r["subtotal"]), tax=D(r["tax"]), total=D(r["total"]), tax_rate=b["rate"], project_id=p.get("project_id"),
++    d.update(status=est_status(r, today_s()), raw_status=r["status"], subtotal=D(r["subtotal"]), tax=D(r["tax"]), total=D(r["total"]), tax_rate=b["rate"], project_id=p.get("project_id"), job_id=r["project_id"],
+              items=[{"description": i[0], "qty": i[1], "unit_price": i[2], "amount": D(i[3]), "taxable": bool(i[4]), "account_id": i[5], "item_id": i[6]} for i in b["items"]])
+     return d
+ 
+@@ -4286,7 +4538,7 @@ class Handler(BaseHTTPRequestHandler):
+                 raise ApiError(403, "Admin access required")
+             if role == "write" and user["role"] == "viewer":
+                 raise ApiError(403, "Your role is read-only")
+-            ctx = Ctx(db, user, body, parse_qs(u.query), params, self.client_address[0], reg, book)
++            ctx = Ctx(db, user, body, parse_qs(u.query), params, client_ip(self), reg, book)
+             try:
+                 if method != "GET" and db is not None:
+                     db.execute("BEGIN IMMEDIATE")
+@@ -4325,6 +4577,63 @@ class Handler(BaseHTTPRequestHandler):
+                     conn.close()
+ 
+ 
++# ---- year-end package for the accountant (one Excel workbook)
++
++def sub_ctx(c, **q):
++    return Ctx(c.db, c.user, {}, {k: [v] for k, v in q.items()}, {}, c.ip, c.reg, c.book)
++
++
++def report_sheet(rep):
++    cols = rep["columns"]
++    out = [[rep["title"]], [rep.get("subtitle") or ""], [], [x["label"] for x in cols]]
++    for r in rep["rows"]:
++        out.append([r.get(x["key"], "") if r.get(x["key"]) is not None else "" for x in cols])
++    return out
++
++
++@route("GET", "/api/export/year-end", "write")
++def r_year_end(c):
++    from bookkeeping import xlsx
++    yr = int(c.qs("year") or date.today().year)
++    if not 2000 <= yr <= 2100:
++        raise ApiError(400, "Pick a valid year")
++    s, e = f"{yr}-01-01", f"{yr}-12-31"
++    co = c.db.execute("SELECT * FROM company WHERE id=1").fetchone()
++    sheets = []
++    rep = lambda fn, **q: report_sheet(fn(sub_ctx(c, **q)))
++    pnl = rep_pnl(sub_ctx(c, start=s, end=e))
++    summary = [["Year-end package", yr], ["Company", co["name"] if co else c.book["name"]], ["Period", f"{s} to {e}"], ["Prepared", today_s()], [],
++               ["Sheet", "What it is"], ["Profit and Loss", "Income and expenses for the year"], ["Balance Sheet", f"Position as of {e}"], ["Trial Balance", f"All accounts as of {e}"],
++               ["AR Aging", "Who owes the company, as of year end"], ["AP Aging", "What the company owes, as of year end"], ["Sales Tax", "Sales tax collected and owed"], ["1099 Workers", "Payments to contractors and who needs a 1099-NEC"],
++               ["Worker Payments", "Every payment to a worker, with job and method (check / transfer / cash)"], ["Jobs", "Each job: contract, billed, collected, cost, profit"], ["Journal", "Every journal line in the year"]]
++    sheets.append(("Summary", summary))
++    sheets.append(("Profit and Loss", report_sheet(pnl)))
++    sheets.append(("Balance Sheet", rep(rep_bs, end=e)))
++    sheets.append(("Trial Balance", rep(rep_tb, end=e)))
++    sheets.append(("AR Aging", rep(rep_ar, end=e)))
++    sheets.append(("AP Aging", rep(rep_ap, end=e)))
++    sheets.append(("Sales Tax", rep(rep_stax, start=s, end=e)))
++    sheets.append(("1099 Workers", rep(rep_1099, year=str(yr))))
++    wp = [["Date", "Worker", "Job", "How paid", "Amount", "Status", "Note"]]
++    for x in c.db.execute("SELECT x.date, COALESCE(v.name, x.payee, '') AS who, COALESCE(p.name,'') AS job, COALESCE(x.pay_method, a.subtype) AS how, x.amount, x.voided, COALESCE(x.memo,'') AS memo "
++                          "FROM expenses x LEFT JOIN contacts v ON v.id=x.vendor_id LEFT JOIN projects p ON p.id=x.project_id JOIN accounts a ON a.id=x.pay_account_id "
++                          "WHERE (x.pay_method IS NOT NULL OR v.is_1099=1) AND x.date BETWEEN ? AND ? ORDER BY who COLLATE NOCASE, x.date", (s, e)).fetchall():
++        wp.append([x["date"], x["who"], x["job"], x["how"], D(x["amount"]), "voided" if x["voided"] else "", x["memo"]])
++    sheets.append(("Worker Payments", wp))
++    jb = [["Job", "Customer", "Status", "Contract", "Billed", "Collected", "Owed by customer", "Costs", "Paid to workers", "Profit so far"]]
++    for r in c.db.execute("SELECT p.*, c.name AS cname FROM projects p LEFT JOIN contacts c ON c.id=p.customer_id ORDER BY p.name COLLATE NOCASE").fetchall():
++        st = project_stats(c.db, r["id"])
++        jb.append([r["name"], r["cname"] or "", r["status"], st["contract"], st["billed"], st["collected"], st["owed_by_customer"], st["cost"], st["labor_cost"], st["profit"]])
++    sheets.append(("Jobs", jb))
++    jr = [["Entry", "Date", "Source", "Description", "Account code", "Account", "Debit", "Credit"]]
++    for r in bookkeeping_records(sub_ctx(c, start=s, end=e)):
++        for l in r["lines"]:
++            jr.append([r["id"], r["date"], r["source"], r["memo"], l["code"], l["name"], l["debit"], l["credit"]])
++    sheets.append(("Journal", jr))
++    audit(c.db, c.user, "export_year_end", "company", 1, str(yr))
++    return Raw(xlsx(sheets), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"year-end-{yr}.xlsx")
++
++
+ def maintenance_loop():
+     """Every 10 minutes: create due recurring invoices/bills in every book; once a day: back up every book and the people list."""
+     while True:
+diff --git a/VAccounting/static/app.css b/VAccounting/static/app.css
+index 098108f..3d11868 100644
+--- a/VAccounting/static/app.css
++++ b/VAccounting/static/app.css
+@@ -226,3 +226,14 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--text); }
+ .bookswitch select:hover { border-color: #5fc2a2; }
+ .nw-group + .nw-group { margin-top: 10px; } .nw-title { font-size: 12px; margin-bottom: 2px; }
+ .num.pos { color: var(--accent); font-weight: 600; }
++
++/* phone receipt entry */
++.snap { max-width: 480px; }
++.snap .f input, .snap .f select { min-height: 48px; font-size: 17px; }
++.snap-amount { font-size: 28px !important; font-weight: 600; }
++.snap-photo { display: flex; align-items: center; justify-content: center; min-height: 84px; border: 2px dashed var(--rule); border-radius: var(--radius); background: #fff; font-weight: 600; cursor: pointer; }
++.snap-photo input { position: absolute; opacity: 0; width: 1px; height: 1px; }
++.snap-go { min-height: 54px; font-size: 18px; justify-content: center; width: 100%; }
++.snap-recent { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid var(--rule); }
++.lang-switch { margin: 0 0 8px; display: flex; gap: 6px; } .lang-switch button { flex: 1; padding: 5px 0; border-radius: 6px; border: 1px solid rgba(255,255,255,.25); background: transparent; color: inherit; cursor: pointer; font-size: 12px; }
++.lang-switch button.on { background: rgba(255,255,255,.18); font-weight: 600; }
+diff --git a/VAccounting/static/app.js b/VAccounting/static/app.js
+index f59ac90..cea2358 100644
+--- a/VAccounting/static/app.js
++++ b/VAccounting/static/app.js
+@@ -181,9 +181,9 @@ ACT.logout = async () => { await api("POST", "/auth/logout").catch(() => {}); S.
+ 
+ // ---------------------------------------------------------------- shell & router
+ const NAV_BUSINESS = [
+-  ["Today", [["dashboard", "Home"], ["bookkeeping", "Daily bookkeeping"]]],
++  ["Today", [["dashboard", "Home"], ["snap", "Snap a receipt"], ["bookkeeping", "Daily bookkeeping"]]],
+   ["Sales & cash", [["cash", "Daily sales & cash"], ["invoices", "Invoices"], ["estimates", "Estimates"], ["customers", "Customers"]]],
+-  ["Spending", [["expenses", "Expenses"], ["bills", "Bills to pay"], ["vendors", "Vendors"]]],
++  ["Spending", [["expenses", "Expenses"], ["bills", "Bills to pay"], ["vendors", "Vendors"], ["workers", "Workers & 1099"]]],
+   ["Bank", [["banking", "Bank matching"], ["transfers", "Transfers"]]],
+   ["Stock & jobs", [["products", "Products & stock"], ["projects", "Projects"]]],
+   ["Reports", [["reports", "All reports"]]],
+@@ -191,7 +191,7 @@ const NAV_BUSINESS = [
+   ["Company", [["settings", "Settings"]]],
+ ];
+ const NAV_HOUSEHOLD = [
+-  ["Today", [["dashboard", "Home"], ["bookkeeping", "Daily bookkeeping"]]],
++  ["Today", [["dashboard", "Home"], ["snap", "Snap a receipt"], ["bookkeeping", "Daily bookkeeping"]]],
+   ["Money", [["expenses", "Spending"], ["income", "Income"], ["transfers", "Transfers"], ["budget", "Budget"]]],
+   ["Accounts", [["money", "Accounts & net worth"], ["banking", "Bank matching"]]],
+   ["Reports", [["reports", "All reports"]]],
+diff --git a/VAccounting/static/books.js b/VAccounting/static/books.js
+index 4dd1dfc..97b1a09 100644
+--- a/VAccounting/static/books.js
++++ b/VAccounting/static/books.js
+@@ -98,7 +98,7 @@ const HOME_GROUPS = [["Are we on track?", ["income-expense", "spending", "budget
+ const visibleReports = () => (isHome() ? REPORTS.filter((r) => HOME_REPORTS[r[0]]).map((r) => [r[0], HOME_REPORTS[r[0]], r[2]]) : REPORTS.filter((r) => !["spending", "income-expense"].includes(r[0]) || r[0] === "spending"));
+ function reportsHome() {
+   const groups = isHome() ? HOME_GROUPS : REPORT_GROUPS, list = visibleReports();
+-  return pageTop("Reports", "Pick the question you want answered.") + `<div class="stack">${groups.map(([title, ids]) => `<div><h2 style="margin-bottom:10px">${title}</h2><div class="report-grid">${ids.map((id) => `<a class="report-card" href="#/reports/${id}"><strong>${esc(list.find((r) => r[0] === id)[1])}</strong><span>${esc(REPORT_PLAIN[id])}</span></a>`).join("")}</div></div>`).join("")}</div>`;
++  return pageTop("Reports", "Pick the question you want answered.") + `<div class="stack">${groups.map(([title, ids]) => `<div><h2 style="margin-bottom:10px">${title}</h2><div class="report-grid">${ids.map((id) => `<a class="report-card" href="#/reports/${id}"><strong>${esc(list.find((r) => r[0] === id)[1])}</strong><span>${esc(REPORT_PLAIN[id])}</span></a>`).join("")}</div></div>`).join("")}${isHome() ? "" : yearEndCard()}</div>`;
+ }
+ FORMS["report-ctl"] = (f, d) => {
+   const p = new URLSearchParams();
+diff --git a/VAccounting/static/cost.js b/VAccounting/static/cost.js
+index d612c7a..9995f3e 100644
+--- a/VAccounting/static/cost.js
++++ b/VAccounting/static/cost.js
+@@ -99,7 +99,7 @@ page(/^\/projects\/(\d+)$/, async (m) => {
+   const p = await api("GET", `/projects/${m[1]}`);
+   const used = p.budget ? Math.min(100, (p.cost / p.budget) * 100) : 0;
+   return pageTop(p.name, [p.customer_name, `<span class="badge ${p.status === "active" ? "open" : "paid"}">${p.status}</span>`].filter(Boolean).join(" · "),
+-    `<a class="btn" href="#/projects">Back</a>${can.write() ? `<a class="btn" href="#/invoices/new?project=${p.id}${p.customer_id ? "&customer=" + p.customer_id : ""}">New invoice</a><a class="btn" href="#/bills/new?project=${p.id}">Enter bill</a><button class="btn" data-act="edit-project" data-id="${p.id}">Edit</button><button class="btn danger" data-act="del-project" data-id="${p.id}">Delete</button>` : ""}`) +
++    `<a class="btn" href="#/projects">Back</a>${p.contract ? `<a class="btn" href="#/projects/${p.id}/statement">Job statement</a>` : ""}${can.write() ? `<a class="btn" href="#/invoices/new?project=${p.id}${p.customer_id ? "&customer=" + p.customer_id : ""}">New invoice</a><a class="btn" href="#/bills/new?project=${p.id}">Enter bill</a><button class="btn" data-act="edit-project" data-id="${p.id}">Edit</button><button class="btn danger" data-act="del-project" data-id="${p.id}">Delete</button>` : ""}`) +
+     `<div class="grid c4" style="margin-bottom:18px"><div class="panel kpi"><div class="t">Revenue</div><div class="v">${USD.format(p.revenue)}</div></div><div class="panel kpi"><div class="t">Cost</div><div class="v">${USD.format(p.cost)}</div><div class="s">${moneyTxt(p.cogs)} product · ${moneyTxt(p.bills_cost)} bills · ${moneyTxt(p.expenses_cost)} expenses</div></div>
+       <div class="panel kpi"><div class="t">Profit</div><div class="v ${p.profit < 0 ? "neg" : ""}">${USD.format(p.profit)}</div></div><div class="panel kpi"><div class="t">Margin</div><div class="v">${marginTxt(p.margin)}</div></div></div>
+     ${p.budget ? `<div class="panel" style="margin-bottom:18px"><div class="bd"><div class="row spread"><strong>Cost against budget</strong><span class="num ${p.cost > p.budget ? "neg" : ""}">${moneyTxt(p.cost)} of ${moneyTxt(p.budget)}</span></div><div class="bar-row" style="padding-bottom:0"><div class="track"><b style="width:${used}%;${p.cost > p.budget ? "background:var(--neg)" : ""}"></b></div></div></div></div>` : ""}
+@@ -135,11 +135,11 @@ function jobPanel(p) {
+       <div class="bar-row"><div class="track"><b style="width:${Math.min(100, p.percent_complete)}%"></b></div></div>
+       ${p.unbilled_work > 0 ? `<div class="attn warn" style="display:flex"><i>!</i><span>About ${USD.format(p.unbilled_work)} of finished work has not been billed. Bill the next step.</span></div>` : '<div class="muted">Everything finished so far has been billed.</div>'}
+       <p class="muted" style="font-size:12px;margin:8px 0 0">Progress is for your tracking. It does not change the books until you create an invoice.</p></div>
+-      ${p.progress.length ? `<div class="ruled" style="padding:0 16px 12px">${p.progress.slice(0, 5).map((g) => `<div><span>${fmtDate(g.date)} · ${g.percent}%${g.note ? " · " + esc(g.note) : ""}</span>${w ? `<button class="btn sm" data-act="del-progress" data-id="${g.id}">×</button>` : ""}</div>`).join("")}</div>` : ""}</div></div>`;
++      ${p.progress.length ? `<div class="ruled" style="padding:0 16px 12px">${p.progress.slice(0, 5).map((g) => `<div><span>${fmtDate(g.date)} · ${g.percent}%${g.note ? " · " + esc(g.note) : ""}</span>${w ? `<button class="btn sm" data-act="del-progress" data-id="${g.id}">×</button>` : ""}</div>`).join("")}</div>` : ""}</div></div>${changesPanel(p)}`;
+ }
+ function laborPanel(p) {
+   return `<div class="panel" style="margin-bottom:18px"><div class="hd"><h2>Paid to workers on this job</h2><span class="row"><span class="num">${moneyTxt(p.labor_cost)}</span>${can.write() ? `<button class="btn sm" data-act="pay-worker" data-id="${p.id}">Pay a worker</button>` : ""}</span></div>${table([
+-    { label: "Date", f: (e) => fmtDate(e.date) }, { label: "Worker", f: (e) => esc(e.payee_name) }, { label: "How paid", f: (e) => esc(e.pay_method) },
++    { label: "Date", f: (e) => fmtDate(e.date) }, { label: "Worker", f: (e) => (e.vendor_id ? `<a href="#/workers/${e.vendor_id}">${esc(e.payee_name)}</a>` : esc(e.payee_name)) }, { label: "How paid", f: (e) => esc(e.pay_method) },
+     { label: "Amount", m: 1, f: (e) => (e.voided ? `<s>${money(e.amount)}</s>` : money(e.amount)) }], p.labor, { empty: "No worker payments yet. Pay by check, transfer or cash; it counts as this job's cost and as wages." })}</div>`;
+ }
+ ACT["add-ms"] = (el) => modal({
+@@ -161,10 +161,10 @@ ACT["pay-worker"] = (el) => {
+   const banks = S.accounts.filter((a) => a.subtype === "bank" && a.active);
+   modal({
+     title: "Pay a worker for this job", submit: "Record payment",
+-    body: `<div class="grid">${F("Worker", "worker", "", "required")}${F("Amount", "amount", "", 'required step="0.01" min="0.01"', "number")}${F("Date", "date", today(), "required", "date")}
++    body: `<div class="grid">${F("Worker (pick or type a new name)", "worker", "", 'required list="worker-list" autocomplete="off"')}<datalist id="worker-list">${S.vendors.filter((v) => v.is_1099).map((v) => `<option value="${esc(v.name)}">`).join("")}</datalist>${F("Amount", "amount", "", 'required step="0.01" min="0.01"', "number")}${F("Date", "date", today(), "required", "date")}
+       ${FS("How paid", "method", '<option value="check">Check</option><option value="transfer">Bank transfer</option><option value="cash">Cash (from the drawer)</option>')}
+       ${FS("Paid from (check / transfer)", "pay_account_id", opts(banks, "id", acctLabel, ""))}<div class="span2">${F("Note", "memo", "", 'placeholder="e.g. 3 days framing"')}</div></div>
+-      <p class="muted" style="margin:12px 0 0">Recorded as this job's wage cost. Withholding and payroll tax filing are not calculated here.</p>`,
+-    onSubmit: async (f, d) => { await api("POST", `/projects/${el.dataset.id}/labor`, d); closeModal(); toast("Payment recorded"); route(); },
++      <p class="muted" style="margin:12px 0 0">Recorded as this job's wage cost and added to the worker's yearly total for their 1099. Withholding and payroll tax filing are not calculated here.</p>`,
++    onSubmit: async (f, d) => { await api("POST", `/projects/${el.dataset.id}/labor`, d); closeModal(); await loadRefs(); toast("Payment recorded"); route(); },
+   });
+ };
+diff --git a/VAccounting/static/i18n-zh.js b/VAccounting/static/i18n-zh.js
+new file mode 100644
+index 0000000..2650a32
+--- /dev/null
++++ b/VAccounting/static/i18n-zh.js
+@@ -0,0 +1,1250 @@
++"use strict";
++/* Chinese strings for the 中文 switch. Add a line here to translate more of the screen: "English text": "中文". */
++window.ZH = {
++"$NaN": "$NaN",
++"% of budget": "占预算 %",
++"(should be)": "(应为)",
++"(you)": "(你)",
++"+ Add line": "+ 添加一行",
++"+ New customer": "+ 新客户",
++"+ New vendor": "+ 新供应商",
++"ACH": "ACH 转账",
++"Accepted": "已接受",
++"Account": "科目",
++"Account detail": "科目明细",
++"Account number": "账号",
++"Accountant — create and edit transactions": "会计 — 可新建和修改记录",
++"Accountant's check that debits equal credits.": "会计用来核对借贷是否平衡。",
++"Accountant's view: every entry in one account.": "会计视角:一个科目里的每一笔。",
++"Accounting defaults": "记账默认设置",
++"Accounts": "账户",
++"Accounts & net worth": "账户和净资产",
++"Accounts Payable": "应付账款",
++"Accounts Payable (owed)": "应付账款(欠款)",
++"Accounts Payable Aging": "应付账款账龄",
++"Accounts Receivable": "应收账款",
++"Accounts Receivable Aging": "应收账款账龄",
++"Account…": "科目…",
++"Accumulated Depreciation": "累计折旧",
++"Action": "操作",
++"Active": "启用",
++"Active (shows in invoice and bill pickers)": "启用(会出现在发票和账单的选项里)",
++"Actual YTD": "今年实际",
++"Add a change order": "添加变更单",
++"Add a payment step": "添加收款步骤",
++"Add a payment step for this extra work": "为这项追加工程加一个收款步骤",
++"Add a worker": "添加工人",
++"Add account": "添加账户",
++"Add an account": "添加账户",
++"Add change": "添加变更",
++"Add expense": "记一笔支出",
++"Add file": "添加文件",
++"Add income": "记一笔收入",
++"Add spending": "记一笔开销",
++"Add step": "添加步骤",
++"Add worker": "添加工人",
++"Address": "地址",
++"Adjust stock": "调整库存",
++"Adjust the books to match the count (the difference is recorded in Cash Over/Short)": "按盘点结果调整账目(差额记入“现金长短款”)",
++"Admin — everything": "管理员 — 全部权限",
++"Advertising & Marketing": "广告与营销",
++"All": "全部",
++"All jobs": "全部工程单",
++"All records": "全部记录",
++"All reports": "全部报表",
++"All sources": "所有来源",
++"All posted journal entries, including reversals and closing entries. Totals are ledger-based, not cash flow. Blank dates mean no limit.": "所有已记账的分录,含冲销和结账分录。合计按账本计算,不是现金流。日期留空表示不限。",
++"All-time. Cost = product cost + project bills + project expenses.": "全部时间。成本 = 商品成本 + 工程单账单 + 工程单费用。",
++"Amount": "金额",
++"Amount (use − to remove work)": "金额(减少工程用负数 −)",
++"Amount deposited": "存入金额",
++"Annual budget": "年度预算",
++"Approved": "已批准",
++"April": "4月",
++"Archive these books": "归档这个账本",
++"Are we on track?": "我们进度正常吗?",
++"Are you earning and spending as planned?": "收入和支出符合计划吗?",
++"As of": "截至",
++"Assets": "资产",
++"Attachments": "附件",
++"Aug": "8月",
++"August": "8月",
++"Avg cost": "平均成本",
++"Back": "返回",
++"Back up your books": "备份账本",
++"Balance": "余额",
++"Balance Sheet": "资产负债表",
++"Balance due": "应付余额",
++"Balance in books": "账上余额",
++"Balance today": "今天余额",
++"Balanced": "已平衡",
++"Balances are lifetime, from the general ledger.": "余额是总账里的累计余额。",
++"Bank": "银行",
++"Bank & Merchant Fees": "银行与刷卡手续费",
++"Bank account": "银行账户",
++"Bank cash flow": "银行现金流",
++"Bank check": "银行支票",
++"Bank matching": "银行对账",
++"Bank transfer": "银行转账",
++"Banking": "银行",
++"Below threshold": "未到门槛",
++"Bill": "账单",
++"Bill by (optional)": "最迟开票日期(可选)",
++"Bill date": "账单日期",
++"Bill now": "现在开票",
++"Bill payment": "付账单",
++"Bill prefix": "账单编号前缀",
++"Bill this step": "为这一步开票",
++"Bill to": "客户",
++"Billed": "已开票",
++"Billed so far": "已开票金额",
++"Billed to date": "累计已开票",
++"Billed to date (including this invoice)": "累计已开票(含本张发票)",
++"Bills": "账单",
++"Bills to pay": "待付账单",
++"Bills you still need to pay, and how late they are.": "还没付的账单,以及逾期多久。",
++"Book": "账本",
++"Books": "账本",
++"Books said": "账上显示",
++"Bring in your statements, match them to the books, and reconcile every month.": "导入银行对账单,和账本逐笔核对,每月对一次账。",
++"Budget": "预算",
++"Budget YTD": "今年预算",
++"Budget for costs": "成本预算",
++"Budget this month": "本月预算",
++"Budget vs Actual": "预算与实际",
++"Budget vs actual": "预算与实际",
++"Business Credit Card": "公司信用卡",
++"By job": "按工程单",
++"CSV file": "CSV 文件",
++"Can sign in": "可以登录",
++"Cancel": "取消",
++"Car Loan": "车贷",
++"Car Loan (owed)": "车贷(欠款)",
++"Card": "刷卡",
++"Card & check receipts not yet deposited": "尚未存银行的刷卡和支票收款",
++"Card & check receipts, not deposited yet": "刷卡和支票收款,还没存银行",
++"Card / check receipts": "刷卡/支票收款",
++"Card terminal": "刷卡机",
++"Cash": "现金",
++"Cash & daily sales": "现金与每日销售",
++"Cash (from the drawer)": "现金(从钱箱出)",
++"Cash / card sale": "现金/刷卡销售",
++"Cash Drawer Control": "现金钱箱核对",
++"Cash Flow": "现金流量",
++"Cash Over/Short": "现金长短款",
++"Cash Wallet": "现金钱包",
++"Cash and bank": "现金和银行",
++"Cash count adjustment": "现金盘点调整",
++"Cash counted": "盘点现金",
++"Cash drawer": "现金钱箱",
++"Cash drawer & deposits": "现金钱箱与存款",
++"Cash on Hand": "库存现金",
++"Cash paid out": "现金支出",
++"Cash received": "收到现金",
++"Cash sales": "现金销售",
++"Cash that should be in the drawer": "钱箱里应有的现金",
++"Cash wallet": "现金钱包",
++"Cash, card, check and transfer payments that came in": "收到的现金、刷卡、支票和转账",
++"Category": "类别",
++"Category…": "类别…",
++"Change orders": "变更单",
++"Charge sales tax": "收销售税",
++"Charge sales tax on this line": "这一行收销售税",
++"Chart of accounts": "科目表",
++"Check": "支票",
++"Checking": "支票账户",
++"Checking or savings account": "支票或储蓄账户",
++"Childcare & Education": "育儿与教育",
++"Choose a category…": "选择类别…",
++"Choose account…": "选择账户…",
++"Choose an account": "选择一个账户",
++"Choose…": "请选择…",
++"Choosing a stocked product adds the quantity to inventory at the amount you enter (average cost). Its cost reaches the P&L when it is sold.": "选择库存商品会按你填的金额(平均成本)加入库存,卖出时成本才进利润表。",
++"City": "城市",
++"Close": "关闭",
++"Closing cash balance": "期末现金余额",
++"Closing drawer balance (expected cash on hand)": "期末钱箱余额(应有现金)",
++"Collected": "已收款",
++"Company": "公司",
++"Company default": "公司默认",
++"Company name": "公司名称",
++"Completed": "已完成",
++"Contact": "联系人",
++"Contract": "合同",
++"Contract amount (what the customer agreed to pay)": "合同金额(客户同意支付的总额)",
++"Contract total": "合同总额",
++"Convert to invoice": "转成发票",
++"Corporation": "公司(Corporation)",
++"Cost": "成本",
++"Cost against budget": "成本与预算",
++"Cost of Goods Sold": "销货成本",
++"Cost of goods": "商品成本",
++"Cost of goods sold account": "销货成本科目",
++"Costs": "成本",
++"Count date": "盘点日期",
++"Count the cash drawer": "清点现金钱箱",
++"Count the drawer": "清点钱箱",
++"Counted": "已盘点",
++"Counted by": "盘点人",
++"Counted the drawer": "清点了钱箱",
++"Counter sales": "柜台销售",
++"Create estimate": "创建报价单",
++"Create invoice": "开发票",
++"Create job": "创建工程单",
++"Created a project": "创建了项目",
++"Credit": "贷方",
++"Credit Card": "信用卡",
++"Credit Card (card)": "信用卡",
++"Credit Card (owed)": "信用卡(欠款)",
++"Credit amount": "抵免金额",
++"Credit card": "信用卡",
++"Credit card payment": "还信用卡",
++"Credit cards": "信用卡",
++"Credit cards (owed)": "信用卡(欠款)",
++"Credit memo": "贷项通知单",
++"Current": "当前",
++"Current contract total": "当前合同总额",
++"Custom dates": "自定义日期",
++"Custom line": "自定义项目",
++"Custom rate": "自定义税率",
++"Customer": "客户",
++"Customer (optional)": "客户(可选)",
++"Customer agreed?": "客户同意了吗?",
++"Customer asked": "客户要求",
++"Customer is tax-exempt: no tax is charged.": "该客户免税:不收销售税。",
++"Customer payment": "客户付款",
++"Customer payments": "客户付款",
++"Customer said yes: create the job": "客户同意了:创建工程单",
++"Customers": "客户",
++"Customers who owe you money, and how late they are.": "欠你钱的客户,以及逾期多久。",
++"Daily bookkeeping": "每日记账",
++"Daily sales": "每日销售",
++"Daily sales & cash": "每日销售与现金",
++"Data": "数据",
++"Date": "日期",
++"Date (used when the file has no date column)": "日期(文件没有日期列时使用)",
++"Debit": "借方",
++"Dec": "12月",
++"December": "12月",
++"Declined": "已拒绝",
++"Default payment terms (days)": "默认付款期限(天)",
++"Default sales tax rate": "默认销售税率",
++"Default sales tax rate (%)": "默认销售税率(%)",
++"Delete": "删除",
++"Deposit": "订金",
++"Deposit from": "存款来源",
++"Deposit slip / reference": "存款单号/备注",
++"Deposit to": "存入",
++"Deposited to": "存入",
++"Deposited to bank": "已存入银行",
++"Deposits to the bank": "存入银行的款项",
++"Depreciation": "折旧",
++"Description": "说明",
++"Detail": "明细",
++"Details": "详情",
++"Did the business make money? Sales minus costs for any period.": "生意赚钱了吗?任意时间段的销售减去成本。",
++"Difference": "差额",
++"Difference (should be zero)": "差额(应为零)",
++"Dig deeper": "深入查看",
++"Dining Out": "外出就餐",
++"Direct expenses": "直接费用",
++"Discount, returned goods, write-off…": "折扣、退货、坏账核销…",
++"Does not repeat": "不重复",
++"Done": "完成度",
++"Download a complete copy of the database (SQLite). Keep backups somewhere safe and off this machine. The server also saves a daily copy in": "下载完整数据库副本(SQLite)。请把备份放在别处保管。服务器每天也会自动备份到",
++"Download the CSV template": "下载 CSV 模板",
++"Draft": "草稿",
++"Drawer counts": "钱箱盘点",
++"Due": "到期",
++"Due date": "到期日",
++"Due now": "现在应付",
++"EIN": "EIN 税号",
++"Edit": "编辑",
++"Edit budget": "编辑预算",
++"Electric & gas": "水电气",
++"Email": "邮箱",
++"Employer payroll": "雇主工资税费",
++"End of day count": "每日收工盘点",
++"English": "English",
++"Enter bill": "录入账单",
++"Enter a full-year amount per account. Reports prorate it by how much of the year has passed.": "为每个科目填全年金额,报表会按已过去的时间比例折算。",
++"Enter the gross amount taken from the drawer or receipts. If the card processor keeps a fee, enter it and only the net reaches the bank. You cannot deposit more than is recorded; if the bank got more, record the missing sales first.": "填从钱箱或收款里取出的总额。如果刷卡公司扣了手续费,把手续费也填上,到银行的就是净额。存款不能超过账上记录;如果银行收到的更多,请先补记漏掉的销售。",
++"Entered by": "录入人",
++"Entertainment": "娱乐",
++"Entry amount": "分录金额",
++"Equipment": "设备",
++"Equity": "所有者权益",
++"Estimate": "报价单",
++"Estimate #": "报价单号",
++"Estimated total": "预计合计",
++"Estimates": "报价单",
++"Every dollar in and out of the cash drawer, to check it adds up.": "现金钱箱的每一笔进出,用来核对是否对得上。",
++"Every month": "每月",
++"Every quarter": "每季度",
++"Every week": "每周",
++"Every year": "每年",
++"Everything the business owns and everything it owes, on one date.": "某一天生意拥有的全部和欠的全部。",
++"Everything you own, everything you owe": "你拥有的和你欠的",
++"Everything you spent, including the cost of what you sold": "你花的全部,包括所卖商品的成本",
++"Excel (.xlsx)": "Excel 表格 (.xlsx)",
++"Excel + receipts ZIP": "Excel + 收据压缩包",
++"Expected finish": "预计完工",
++"Expected profit": "预计利润",
++"Expense": "支出",
++"Expense line": "支出项",
++"Expenses": "支出",
++"Expired": "已过期",
++"Export CSV": "导出 CSV",
++"February": "2月",
++"Fee": "手续费",
++"Files": "文件",
++"Fills an empty company with example customers, invoices, bills and expenses so you can explore the reports. Only works before you have recorded any transactions.": "给空账本填入示例客户、发票、账单和支出,方便你试用报表。只有在还没记任何交易时才能用。",
++"Filter": "筛选",
++"Final": "尾款",
++"Final payment": "尾款",
++"Fiscal year starting": "财年开始于",
++"Fiscal year starts in": "财年开始月份",
++"For a card or loan, enter the amount you owe. The starting balance is recorded against “Opening Balance Equity”, not as income.": "信用卡或贷款请填你欠的金额。期初余额记在“期初余额权益”下,不算收入。",
++"For your accountant": "给会计用",
++"From": "从",
++"From whom": "来自谁",
++"Full log": "完整记录",
++"Gas station": "加油站",
++"Gifts & Donations": "礼物与捐赠",
++"Gross Profit": "毛利",
++"Gross profit": "毛利",
++"Gross sales": "销售总额",
++"Groceries": "买菜日用",
++"Hand it to your accountant": "交给你的会计",
++"Health & Medical": "医疗健康",
++"History": "历史",
++"Home": "首页",
++"Home & Property": "房产",
++"Home, car or other property": "房子、车或其他财产",
++"How is the business doing?": "生意怎么样?",
++"How much came in as cash, card, check and transfer, month by month.": "每个月现金、刷卡、支票、转账各收了多少。",
++"How much do you want to spend per month in each category? Leave blank for no limit.": "每个类别每月想花多少?留空表示不限。",
++"How paid": "付款方式",
++"How the money came in": "钱是怎么收到的",
++"I will add steps later": "以后再加步骤",
++"ID / source": "编号/来源",
++"Import": "导入",
++"Import bank statement": "导入银行对账单",
++"Import from CSV": "从 CSV 导入",
++"In the bank": "在银行里",
++"Income": "收入",
++"Income account": "收入科目",
++"Income vs Spending": "收入与支出",
++"Income vs spending": "收入与支出",
++"Income, spending and how much you kept, month by month.": "每月的收入、支出和结余。",
++"Individual / sole proprietor": "个人/个体户",
++"Insurance": "保险",
++"Interest & Dividends": "利息与股息",
++"Internet": "网络",
++"Inventory": "库存",
++"Inventory Adjustments": "库存调整",
++"Inventory Valuation": "库存估值",
++"Inventory asset account": "库存资产科目",
++"Inventory in the general ledger": "总账里的库存",
++"Inventory value": "库存价值",
++"Investments or retirement": "投资或退休账户",
++"Invite team member": "邀请团队成员",
++"Invoice": "发票",
++"Invoice #": "发票号",
++"Invoice footer": "发票页脚",
++"Invoice payments in cash": "现金收的发票款",
++"Invoice prefix": "发票编号前缀",
++"Invoiced": "已开发票",
++"Invoices": "发票",
++"Invoices and bills that create themselves on a schedule.": "按计划自动生成的发票和账单。",
++"Invoices, bills, expenses and a real double-entry ledger — built for US small businesses.": "发票、账单、支出和真正的复式记账总账 — 为美国小企业打造。",
++"Issue credit": "开贷项",
++"Issue date": "开具日期",
++"Issued": "开具日",
++"Item": "项目",
++"January": "1月",
++"Job": "工程单",
++"Job Labor Wages": "工程人工工资",
++"Job profit": "工程单利润",
++"Job site / address": "工地/地址",
++"Job statement": "工程对账单",
++"Jobs": "工程单",
++"Jobs & projects": "工程单与项目",
++"Jobs in progress": "进行中的工程单",
++"Journal": "日记账",
++"Journal entries / transfers": "日记账分录/转账",
++"Jul": "7月",
++"July": "7月",
++"Jun": "6月",
++"June": "6月",
++"Just saved": "刚保存的",
++"Kept (income − spending)": "结余(收入 − 支出)",
++"Kind": "类型",
++"Kind of income": "收入类型",
++"Know where your money stands.": "随时知道你的钱在哪。",
++"LLC": "有限责任公司 (LLC)",
++"Landlord": "房东",
++"Last drawer count": "上次盘点钱箱",
++"Last fiscal year": "上一财年",
++"Last month": "上个月",
++"Last reconciled": "上次对账",
++"Latest changes": "最近的修改",
++"Legal name": "法定名称",
++"Liabilities": "负债",
++"Lines without a product": "没选商品的行",
++"Load sample data": "载入示例数据",
++"Loan or mortgage": "贷款或房贷",
++"Loans": "贷款",
++"Loans (owed)": "贷款(欠款)",
++"Loans Payable": "应付贷款",
++"Loans Payable (owed)": "应付贷款(欠款)",
++"Lock books through": "锁账到",
++"Low stock": "库存偏低",
++"Made a deposit": "存了一笔款",
++"Make a deposit": "存款",
++"Manage": "管理",
++"Manual": "手动",
++"March": "3月",
++"Margin": "毛利率",
++"May": "5月",
++"Meals & Entertainment": "餐饮招待",
++"Memo": "备注",
++"Menu": "菜单",
++"Method": "方式",
++"Missing": "缺失",
++"Money": "钱",
++"Money Received by Method": "按方式统计的收款",
++"Money in and out": "钱的进出",
++"Money moved between your own accounts": "你自己账户之间转的钱",
++"Money received": "收到的钱",
++"Money received by method": "按方式统计的收款",
++"Money that moved in and out of your bank accounts.": "进出银行账户的钱。",
++"Money you have": "你有的钱",
++"Month": "月份",
++"Monthly budget": "每月预算",
++"Monthly savings": "每月储蓄",
++"Mortgage": "房贷",
++"Mortgage (owed)": "房贷(欠款)",
++"Move money": "转钱",
++"Moving from another system or a spreadsheet? Import in this order: chart of accounts, customers and vendors, then opening balances.": "从别的系统或表格搬过来?请按顺序导入:科目表,客户和供应商,最后是期初余额。",
++"Moving money between your own accounts is not income or spending. To pay a credit card, move money from your bank account to the card.": "自己账户之间转钱不算收入也不算支出。还信用卡就是把钱从银行账户转到信用卡。",
++"Moving-average cost, as of now": "移动平均成本(截至现在)",
++"Name": "名称",
++"Name of these books": "账本名称",
++"Needs your attention": "需要你注意",
++"Net Income": "净利润",
++"Net change": "净变化",
++"Net change in cash": "现金净变化",
++"Net income": "净利润",
++"Net income (cumulative, not yet closed)": "净利润(累计,尚未结账)",
++"Net position": "净头寸",
++"Net worth": "净资产",
++"Never": "从未",
++"New account": "新账户",
++"New customer": "新客户",
++"New estimate": "新报价单",
++"New invoice": "新发票",
++"New job / project": "新工程单/项目",
++"New journal entry": "新日记账分录",
++"New product": "新商品",
++"New product or service": "新商品或服务",
++"New project": "新项目",
++"New vendor": "新供应商",
++"No": "否",
++"No bills on this project.": "这个项目没有账单。",
++"No payments recorded yet.": "还没有收款记录。",
++"No recurring items yet. Choose “Repeat this invoice” when you create an invoice.": "还没有重复项目。开发票时选“重复这张发票”即可。",
++"No transfers in this period.": "这段时间没有转账。",
++"No.": "编号",
++"Non-stock product": "非库存商品",
++"Non-taxable": "免税",
++"Not on statement": "不在对账单上",
++"Not yet": "还没有",
++"Note": "备注",
++"Notes": "备注",
++"Notes shown on estimate": "报价单上显示的备注",
++"Notes shown on invoice": "发票上显示的备注",
++"Nov": "11月",
++"November": "11月",
++"Number": "编号",
++"Oct": "10月",
++"October": "10月",
++"Of which cash": "其中现金",
++"Office Supplies": "办公用品",
++"On bank statement": "在银行对账单上",
++"On hand": "现有库存",
++"Open": "未结",
++"Opening balance — owner investment": "期初余额 — 老板投入",
++"Opening balances": "期初余额",
++"Opening cash balance": "期初现金余额",
++"Opening drawer balance": "期初钱箱余额",
++"Operating Expenses": "营业费用",
++"Or paste the CSV text": "或粘贴 CSV 文本",
++"Or payee name": "或收款人名称",
++"Original contract": "原合同",
++"Other": "其他",
++"Other Expenses": "其他支出",
++"Other Income": "其他收入",
++"Other Spending": "其他开销",
++"Over / short": "长/短款",
++"Overdue": "逾期",
++"Owed": "欠款",
++"Owed to the state now:": "现在欠州政府:",
++"Owed to you minus what you owe": "别人欠你的减去你欠别人的",
++"Owes you": "欠你",
++"Owner's Draws": "老板提款",
++"Owner's Equity": "老板权益",
++"Paid": "已付",
++"Paid by": "付款方式",
++"Paid for this job": "这一单的工钱",
++"Paid from": "付款账户",
++"Paid from (check / transfer)": "付款账户(支票/转账)",
++"Paid in cash": "现金支付",
++"Paid in year": "全年已付",
++"Paid out": "付出",
++"Paid to": "付给",
++"Paid to date": "累计已付",
++"Paid to workers on this job": "这一单付给工人的钱",
++"Paid with": "付款方式",
++"Partial": "部分付款",
++"Partnership": "合伙企业",
++"Password": "密码",
++"Pay a worker": "给工人付钱",
++"Pay a worker for this job": "给这一单的工人付钱",
++"Payables": "应付",
++"Payee": "收款人",
++"Payment date": "付款日期",
++"Payment schedule": "收款计划",
++"Payment steps": "收款步骤",
++"Payment terms (days)": "付款期限(天)",
++"Payroll Liabilities": "应付工资税费",
++"Payroll Liabilities (owed)": "应付工资税费(欠款)",
++"Payroll Taxes": "工资税",
++"People": "人员",
++"Per month": "每月",
++"Percent complete (total so far)": "完成百分比(累计)",
++"Period": "期间",
++"Personal Care": "个人护理",
++"Pets": "宠物",
++"Phone": "电话",
++"Pick an account to see every posting and its running balance.": "选一个账户,查看每笔入账和累计余额。",
++"Pick the question you want answered.": "选一个你想知道答案的问题。",
++"Post any difference to Owner's Equity": "把差额记入老板权益",
++"Post entry": "过账",
++"Prepaid Expenses": "预付费用",
++"Prepared for": "客户",
++"Previous month": "上月",
++"Price": "价格",
++"Print": "打印",
++"Print / PDF": "打印 / 存为 PDF",
++"Processor fee (card deposits)": "刷卡手续费(刷卡存款)",
++"Product": "商品",
++"Product Profitability": "商品盈利",
++"Product Sales": "商品销售",
++"Product margins": "商品毛利",
++"Products & stock": "商品与库存",
++"Products and jobs": "商品和工程",
++"Products and services": "商品和服务",
++"Professional Fees": "专业服务费",
++"Profit": "利润",
++"Profit & Loss": "利润表",
++"Progress is for your tracking. It does not change the books until you create an invoice.": "进度只是你自己的记录,开发票之前不会改动账目。",
++"Progress payment": "进度款",
++"Project": "项目",
++"Project (optional)": "项目(可选)",
++"Project Profitability": "项目盈利",
++"Project name": "项目名称",
++"Projects": "项目",
++"Property and investments": "财产和投资",
++"Qty": "数量",
++"Qty sold": "销售数量",
++"Quantity": "数量",
++"Quantity received": "收货数量",
++"Quote first, invoice later: accepted estimates convert to invoices in one click.": "先报价后开票:客户接受的报价单一键转成发票。",
++"Rate": "单价",
++"Reason": "原因",
++"Reason / who asked": "原因/谁提出的",
++"Receivables": "应收",
++"Recent activity": "最近动态",
++"Record a sale": "记一笔销售",
++"Record every cash or card sale as income, right when it happens.": "每笔现金或刷卡销售,发生时就记为收入。",
++"Record deposit": "记录存款",
++"Record payment": "记录付款",
++"Record sale": "记录销售",
++"Record sales tax payment": "记录销售税缴纳",
++"Record tax payment": "记录缴税",
++"Recurring": "重复",
++"Reference": "参考号",
++"Reference (check #, confirmation)": "参考号(支票号、确认号)",
++"Remaining to be billed": "尚未开票金额",
++"Remove": "移除",
++"Remove line": "删除这一行",
++"Rename categories & accounts": "重命名类别和账户",
++"Rent": "租金",
++"Reorder when stock reaches": "库存降到多少时补货",
++"Repairs & Maintenance": "维修保养",
++"Repeat this invoice": "重复这张发票",
++"Repeating items": "重复项目",
++"Reports": "报表",
++"Reset password (optional)": "重设密码(可选)",
++"Restaurant": "餐厅",
++"Retainage held back by customer (%)": "客户扣下的保留金比例 (%)",
++"Retainage release": "保留金释放",
++"Retained Earnings": "留存收益",
++"Retirement & Investments": "退休与投资",
++"Revenue": "收入",
++"Revenue and expenses by month": "按月的收入和支出",
++"Reverse": "冲销",
++"Role": "角色",
++"Run due items now": "立刻执行到期项目",
++"Run report": "生成报表",
++"SKU": "货号",
++"SKU (optional)": "货号(可选)",
++"SSN / EIN": "SSN / EIN 税号",
++"Salaries & Wages": "工资薪金",
++"Salaries, wages and payroll costs": "工资、薪金和人工成本",
++"Salary & Wages": "工资薪金",
++"Sale price": "售价",
++"Sales": "销售",
++"Sales & cash": "销售与现金",
++"Sales (income earned)": "销售(赚到的收入)",
++"Sales Tax Payable": "应付销售税",
++"Sales Tax Payable (owed)": "应付销售税(欠款)",
++"Sales Tax Summary": "销售税汇总",
++"Sales amount (before tax)": "销售额(税前)",
++"Sales minus spending": "销售减支出",
++"Sales tax": "销售税",
++"Sales tax payment": "缴销售税",
++"Sales tax payments": "销售税缴纳记录",
++"Sales tax rate (%)": "销售税率 (%)",
++"Sales tax rates": "销售税率",
++"Sales tax you collected and what you have paid the state.": "你收的销售税,以及已经交给州政府的部分。",
++"Sample data": "示例数据",
++"Save": "保存",
++"Save bill": "保存账单",
++"Save budget": "保存预算",
++"Save count": "保存盘点",
++"Save expense": "保存支出",
++"Save income": "保存收入",
++"Save receipt": "保存收据",
++"Save settings": "保存设置",
++"Save transfer": "保存转账",
++"Saved": "已保存",
++"Savings": "储蓄",
++"Savings rate": "储蓄率",
++"Search memo or account": "搜索备注或科目",
++"Search name or SKU": "搜索名称或货号",
++"Search name or email": "搜索名称或邮箱",
++"Search notes / accounts": "搜索备注/科目",
++"Search number or customer": "搜索编号或客户",
++"Search payee, category, memo": "搜索收款人、类别、备注",
++"Search vendor or bill #": "搜索供应商或账单号",
++"See margins by product": "按商品查看毛利率",
++"Select…": "选择…",
++"Sent": "已发送",
++"Sep": "9月",
++"September": "9月",
++"Service": "服务",
++"Service Revenue": "服务收入",
++"Set up a job when you get an order: contract, payment steps, costs and what is left to collect. Tag invoices, bills and expenses to it.": "接到活就先建一单:合同、收款步骤、成本,以及还剩多少没收。发票、账单和支出都可以归到这一单。",
++"Settings": "设置",
++"Share": "占比",
++"Share of money received": "收款占比",
++"Shopping": "购物",
++"Side Income": "副业收入",
++"Sign in": "登录",
++"Sign out": "退出登录",
++"Site": "工地",
++"Snap a receipt": "拍收据",
++"Software & Subscriptions": "软件与订阅",
++"Spending": "开销",
++"Spending against your monthly limits": "本月开销与限额对比",
++"Spending by Category": "按类别的开销",
++"Spending by category": "按类别的开销",
++"Spent": "已花",
++"Start date": "开始日期",
++"State": "州",
++"Statement": "对账单",
++"Status": "状态",
++"Step": "步骤",
++"Still to be billed": "还没开票的部分",
++"Stock & jobs": "库存与工程",
++"Stock adjustment": "库存调整",
++"Stock value": "库存价值",
++"Stocked product": "库存商品",
++"Stocked products track quantity and cost. Receive stock by entering a bill with this product; selling it on an invoice moves its average cost to Cost of Goods Sold automatically.": "库存商品会记录数量和成本。录入含该商品的账单就是进货;在发票上卖出时,平均成本自动转入销货成本。",
++"Stop repeating after (optional)": "在此日期后停止重复(可选)",
++"Store or person": "商店或个人",
++"Street address": "街道地址",
++"Student Loans (owed)": "学生贷款(欠款)",
++"Subscriptions": "订阅",
++"Subtotal": "小计",
++"Switch books": "切换账本",
++"TIN": "税号 (TIN)",
++"Take a photo, type the amount, done. Works on your phone.": "拍张照,填金额,搞定。手机上就能用。",
++"Tax": "税",
++"Tax ID (EIN / SSN)": "税号 (EIN / SSN)",
++"Tax collected": "已收税款",
++"Tax rate preset": "税率预设",
++"Tax-exempt (no sales tax)": "免税(不收销售税)",
++"Taxable": "应税",
++"Taxable sales": "应税销售额",
++"Taxes": "税务",
++"Taxes & Fees": "税费",
++"Taxes & Licenses": "税费与执照",
++"Team": "团队",
++"Telephone & Internet": "电话与网络",
++"Temporary password": "临时密码",
++"Terms": "条款",
++"Thank you for your business. Payment due within terms.": "感谢惠顾,请按条款期限付款。",
++"The books say there should be": "账上显示应该有",
++"The money goes back to the drawer or undeposited funds in your books.": "这笔钱会回到钱箱或账上的“未存款项”。",
++"Thirds": "三等分",
++"This book": "这个账本",
++"This creates an invoice for the customer and books the income. Continue?": "这会给客户开一张发票并记为收入。继续吗?",
++"This is an estimate, not an invoice. Prices are valid until the date above.": "这是报价单,不是发票。价格在上述日期前有效。",
++"This makes a job with the contract amount from the estimate and a payment schedule. Nothing is booked as income until you bill a step.": "这会按报价单的金额建一个工程单并生成收款计划。你给某一步开票之前,不会记任何收入。",
++"This month": "本月",
++"This quarter": "本季度",
++"This reverses the sale in your books. Voided sales are flagged for review on the drawer page.": "这会在账上冲销这笔销售。作废的销售会在钱箱页面标出来供检查。",
++"This week": "本周",
++"This year": "今年",
++"To": "到",
++"To review": "待检查",
++"Today": "今天",
++"Total": "合计",
++"Total Assets": "资产合计",
++"Total Cost of Goods Sold": "销货成本合计",
++"Total Equity": "权益合计",
++"Total Expenses": "费用合计",
++"Total Liabilities": "负债合计",
++"Total Liabilities & Equity": "负债和权益合计",
++"Total Operating Expenses": "营业费用合计",
++"Total Revenue": "收入合计",
++"Total cash paid out": "现金支出合计",
++"Total cash received": "现金收入合计",
++"Total for period": "期间合计",
++"Total inventory value": "库存总价值",
++"Total received": "收款合计",
++"Total spending": "开销合计",
++"Totals": "合计",
++"Transactions dated on or before the lock date cannot be added, changed or voided — use it after filing taxes or closing a period. Clear it to unlock.": "锁账日期及之前的交易不能再新增、修改或作废 — 报完税或结完一期账后使用。清空即可解锁。",
++"Entries dated on or before the lock date cannot be added, changed or voided. Use it once a month or year is settled. Clear it to unlock.": "锁账日期及之前的分录不能再新增、修改或作废。某个月或某年结清后使用。清空即可解锁。",
++"Transfer": "转账",
++"Transfers": "转账",
++"Transportation & Gas": "交通与油费",
++"Travel": "差旅",
++"Trial Balance": "试算平衡表",
++"Trial balance": "试算平衡表",
++"Type": "类型",
++"Undeposited Funds": "未存款项",
++"Unit price": "单价",
++"Unpaid": "未付",
++"Update progress": "更新进度",
++"Update work done": "更新完成进度",
++"Usual purchase cost": "常规进货价",
++"Utilities": "水电网络",
++"Utilities & Internet": "水电与网络",
++"Valid until": "有效期至",
++"Value": "价值",
++"Variance": "差异",
++"Vehicles": "车辆",
++"Vendor": "供应商",
++"Vendor (optional)": "供应商(可选)",
++"Vendor bill payments": "供应商账单付款",
++"Vendor ref": "供应商参考号",
++"Vendor's invoice #": "供应商发票号",
++"Vendors": "供应商",
++"Viewer — read only": "查看者 — 只读",
++"Void": "作废",
++"Void / reversal": "作废/冲销",
++"Void deposit": "作废存款",
++"Void sale": "作废销售",
++"Voids & other": "作废及其他",
++"Wages and payroll": "工资和人工",
++"Waiting for statement": "等待对账单",
++"Website": "网站",
++"Weekly count": "每周盘点",
++"What are you importing?": "你要导入什么?",
++"What changed": "改了什么",
++"What each job earned after its costs.": "每一单扣掉成本后赚了多少。",
++"What for": "用途",
++"What is on the shelf and what it cost you.": "货架上有什么,进价多少。",
++"What kind?": "什么类型?",
++"What we have": "我们拥有的",
++"What you earned from sales, before costs": "销售赚到的钱(扣成本前)",
++"What you own & owe": "你拥有的和欠的",
++"What you sell, what it costs you, and what is on the shelf.": "你卖什么、成本多少、库存多少。",
++"When": "时间",
++"Where / who": "在哪/谁",
++"Where the cash is, what was deposited, and whether it adds up.": "现金在哪、存了多少、账对不对得上。",
++"Where the money went": "钱花到哪了",
++"Where the money went, by category.": "钱花在了哪些类别上。",
++"Which products make the most profit, after their cost.": "扣掉成本后,哪些商品最赚钱。",
++"Who": "谁",
++"Who owes what": "谁欠谁",
++"Who owes you": "谁欠你",
++"Who you owe": "你欠谁",
++"Wire": "电汇",
++"Work done": "完成情况",
++"Worker": "工人",
++"Worker (pick or type a new name)": "工人(选择或输入新名字)",
++"Workers": "工人",
++"Year": "年份",
++"Year starts in": "年度开始于",
++"Year to date": "今年累计",
++"Year-end": "年底",
++"Year-end close": "年度结账",
++"Year-end package (Excel)": "年底打包(Excel)",
++"Year-end package downloaded": "年底打包已下载",
++"Yes, approved": "是,已同意",
++"You owe": "你欠",
++"You own": "你拥有",
++"Your accounts": "你的账户",
++"ZIP": "邮编",
++"active": "启用",
++"admin": "管理员",
++"approved": "已批准",
++"bill": "账单",
++"billed": "已开票",
++"cash": "现金",
++"check": "支票",
++"contract minus costs so far": "合同金额减去目前成本",
++"deposit": "订金",
++"expense": "支出",
++"get it before you pay more": "再付钱之前先拿到",
++"income": "收入",
++"individual": "个人",
++"invoice": "发票",
++"manual": "手动",
++"matched": "已对上",
++"missing": "缺失",
++"no change": "无变化",
++"not adjusted": "未调整",
++"of it cash": "其中现金",
++"optional": "可选",
++"overdue": "逾期",
++"to be billed": "待开票",
++"transfer": "转账",
++"waiting for customer": "等客户确认",
++"— none —": "— 无 —",
++"📷 Take photo of receipt": "📷 拍收据照片",
++"1099 list": "1099 名单",
++"1099 status": "1099 状态",
++"1099s to file": "需要报的 1099",
++"30% deposit · 40% progress · 30% final": "30% 订金 · 40% 进度款 · 30% 尾款",
++"50% deposit · 50% final": "50% 订金 · 50% 尾款",
++"A business or company": "一家公司或生意",
++"A reversing entry is posted. The original stays on record as voided.": "会记一笔冲销分录,原记录保留并标为作废。",
++"A reversing entry will be posted and the expense stays on record as void.": "会记一笔冲销分录,这笔支出保留并标为作废。",
++"Account added": "账户已添加",
++"Account not found.": "找不到该账户。",
++"Account saved": "账户已保存",
++"Activity log": "操作记录",
++"Add bank transaction": "添加银行交易",
++"Add rate": "添加税率",
++"Add transaction": "添加交易",
++"Added": "已添加",
++"All clear.": "一切正常。",
++"All clear. Nothing needs your attention right now.": "一切正常,目前没有需要你处理的事。",
++"Archived": "已归档",
++"Auto-match": "自动匹配",
++"Auto-match after import": "导入后自动匹配",
++"Back to dashboard": "回到首页",
++"Balance of checked items": "已勾选项目的余额",
++"Beginning balance": "期初余额",
++"Bill #": "账单号",
++"Budget saved": "预算已保存",
++"CSV file from your bank": "银行导出的 CSV 文件",
++"Change password": "修改密码",
++"Change recorded": "变更已记录",
++"Check off what appears on your statement": "勾出对账单上出现的项目",
++"Check the columns": "检查列对应",
++"Cleared": "已核销",
++"Close the fiscal year": "结账本财年",
++"Closed": "已结账",
++"Closing entries": "结账分录",
++"Company settings saved": "公司设置已保存",
++"Confirm": "确认",
++"Contract updated": "合同已更新",
++"Cost value": "成本价值",
++"Count correction": "盘点修正",
++"Create and match": "创建并匹配",
++"Create books": "创建账本",
++"Create company": "创建公司",
++"Create entry": "创建分录",
++"Create entry from bank transaction": "根据银行交易创建分录",
++"Create your login and your first set of books. You can add more books later: another company, or a family budget.": "创建你的登录账号和第一套账本。以后可以再加账本:另一家公司,或家庭账。",
++"Created": "已创建",
++"Creates an invoice dated today with the same lines and posts it to your books.": "创建一张今天日期、内容相同的发票并记入账本。",
++"Credit applied": "贷项已应用",
++"Customers using it fall back to the company default rate.": "使用它的客户会改用公司默认税率。",
++"Damaged or lost": "损坏或丢失",
++"Delete bank transaction": "删除银行交易",
++"Delete contact": "删除联系人",
++"Delete estimate": "删除报价单",
++"Delete project": "删除项目",
++"Delete rate": "删除税率",
++"Delete schedule": "删除计划",
++"Deleted": "已删除",
++"Deposit / money in": "存入/收入",
++"Deposit recorded": "存款已记录",
++"Deposit voided": "存款已作废",
++"Disabled": "已停用",
++"Documents already created are kept.": "已经生成的单据会保留。",
++"Download a sample CSV built from this account's books": "下载根据这个账户账目生成的示例 CSV",
++"Edit / W-9": "编辑 / W-9",
++"Ending balance": "期末余额",
++"Entry": "分录",
++"Entry created and matched": "分录已创建并匹配",
++"Entry posted": "分录已记账",
++"Entry reversed": "分录已冲销",
++"Every set of books is completely separate: its own accounts, customers, entries and reports. You use the same login for all of them and can invite different people to each. Switch between them from the menu on the left.": "每套账本完全独立:各有自己的科目、客户、分录和报表。你用同一个登录账号管理全部,也可以给每套账本邀请不同的人。在左边菜单里切换。",
++"Estimate deleted": "报价单已删除",
++"Estimate updated": "报价单已更新",
++"Everything finished so far has been billed.": "到目前为止完成的工程都已开票。",
++"Expense saved": "支出已保存",
++"Expense voided": "支出已作废",
++"File": "文件",
++"File removed": "文件已移除",
++"Finish reconciliation": "完成对账",
++"If it was approved, the contract goes back by that amount.": "如果已经批准,合同金额会相应退回。",
++"If this contact has transactions it will be deactivated instead of deleted.": "如果这个联系人有交易记录,会改为停用而不是删除。",
++"Ignore": "忽略",
++"Ignored": "已忽略",
++"Import CSV": "导入 CSV",
++"Import transactions": "导入交易",
++"Inactive": "已停用",
++"Income saved": "收入已保存",
++"Invoice created": "发票已创建",
++"Job created": "工程单已创建",
++"Last 6 months": "最近 6 个月",
++"Latest 300 events": "最近 300 条记录",
++"Let’s get started": "开始吧",
++"Loading…": "加载中…",
++"Mark as sent": "标为已发送",
++"Match": "匹配",
++"Match to a transaction in your books": "匹配账本里的一笔交易",
++"Matched": "已匹配",
++"Matches the books.": "和账本一致。",
++"Missing W-9": "缺 W-9",
++"My family or personal money": "我的家庭或个人资金",
++"Net income to move to Retained Earnings": "要转入留存收益的净利润",
++"New books": "新账本",
++"Next": "下一个",
++"Next month": "下个月",
++"No accounts yet.": "还没有账户。",
++"No address yet": "还没有地址",
++"No bank or credit card accounts. Add one in the chart of accounts.": "还没有银行或信用卡账户。请在科目表里添加。",
++"No budget yet.": "还没有预算。",
++"No completed reconciliations yet.": "还没有完成过的对账。",
++"No changes. When the customer adds or removes work, record it here so the contract and the paper trail stay right.": "暂无变更。客户加活或减活时,在这里记一笔,合同金额和凭据就都对得上。",
++"No contract amount yet. Edit the job and enter what the customer agreed to pay to track payment steps and unbilled work.": "还没有合同金额。编辑这一单,填入客户同意支付的总额,就能跟踪收款步骤和未开票的工程。",
++"No counts yet. Counting the drawer regularly is the best check that every cash sale was recorded.": "还没有盘点记录。定期清点钱箱,是确认每笔现金销售都入账的最好办法。",
++"No data for this period": "这段时间没有数据",
++"No deposits yet. When you take cash to the bank, record it here.": "还没有存款记录。把现金存进银行时,在这里记一笔。",
++"No estimates yet.": "还没有报价单。",
++"No expenses found.": "没有找到支出。",
++"No expenses on this project.": "这个项目没有支出。",
++"No income recorded in this period.": "这段时间没有收入记录。",
++"No invoices on this project.": "这个项目没有发票。",
++"No journal entries found": "没有找到日记账分录",
++"No money received in this month yet.": "这个月还没有收款。",
++"No payment schedule.": "没有收款计划。",
++"No payment steps yet. Add the deposit, progress payments and final payment.": "还没有收款步骤。请添加订金、进度款和尾款。",
++"No payments in": "没有付款记录:",
++"No projects yet. Create one, then pick it on invoices, bills and expenses.": "还没有项目。先建一个,然后在发票、账单和支出里选它。",
++"No sales recorded in this period.": "这段时间没有销售记录。",
++"No saved rates. Add the rates you charge, then pick them on invoices or set one as a customer's default.": "还没有税率。添加你收的税率,然后在发票里选,或设为某个客户的默认税率。",
++"No spending or budget yet": "还没有开销或预算",
++"No spending recorded this month.": "本月还没有开销记录。",
++"No stock movements yet.": "还没有库存变动。",
++"No transactions yet.": "还没有交易。",
++"No workers yet. Add one here, or just pay a worker from a job and they are added for you.": "还没有工人。在这里添加,或者直接在工程单里给工人付钱,系统会自动帮你建档。",
++"No years closed yet.": "还没有结过账的年度。",
++"Nobody. All settled.": "没有人。都结清了。",
++"None yet.": "暂无。",
++"Not balanced yet. Look for a transaction on the statement that is missing here, a duplicate, or an amount typed wrong.": "还没对平。找找看:对账单上有而这里没有的交易、重复的交易,或金额填错的。",
++"Nothing here yet.": "这里还没有内容。",
++"Nothing in the books has this exact amount yet. Use": "账里还没有金额完全一样的记录。请使用",
++"Nothing to close: no revenue or expense activity through that date.": "没有可结账的内容:到那天为止没有收入或支出。",
++"Nothing yet.": "暂无。",
++"Only projects without transactions can be deleted.": "只有没有交易记录的项目才能删除。",
++"Page not found": "页面不存在",
++"Paid in": "已付 ·",
++"Password changed": "密码已修改",
++"Pay bill": "付账单",
++"Payment recorded": "付款已记录",
++"Payment reversed": "付款已冲销",
++"Payment voided": "付款已作废",
++"Payments": "付款",
++"Payments in": "付款记录 ·",
++"Post adjustment": "记账调整",
++"Posts an equal and opposite entry on the original date.": "在原日期记一笔相反的分录。",
++"Preview": "预览",
++"Product saved": "商品已保存",
++"Progress saved": "进度已保存",
++"Project deleted": "项目已删除",
++"Project saved": "项目已保存",
++"Rate saved": "税率已保存",
++"Receipts and files": "收据和文件",
++"Reconciliation": "对账",
++"Reconciliation complete": "对账完成",
++"Reconciliation undone": "对账已撤销",
++"Remove file": "移除文件",
++"Remove this change?": "移除这条变更?",
++"Reopen": "重新打开",
++"Reopen year": "重新打开年度",
++"Reopened": "已重新打开",
++"Repeats": "重复",
++"Restore": "恢复",
++"Restored": "已恢复",
++"Reverse entry": "冲销分录",
++"Reverse payment": "冲销付款",
++"Reversed": "已冲销",
++"Reverses the closing entry. The lock date is not changed.": "冲销结账分录。锁账日期不会改变。",
++"Sale recorded": "销售已记录",
++"Sale voided": "销售已作废",
++"Sample data loaded": "示例数据已载入",
++"Schedule": "计划",
++"Search": "搜索",
++"Select all": "全选",
++"Set monthly limits": "设置每月限额",
++"Set monthly limits for the categories you want to keep an eye on.": "为你想盯着的类别设置每月限额。",
++"Set up accounts": "设置账户",
++"Size": "大小",
++"Source": "来源",
++"Spending saved": "开销已保存",
++"Start by recording a sale or creating your first invoice. Or explore with sample data.": "先记一笔销售或开第一张发票,也可以先用示例数据体验。",
++"Statement date": "对账单日期",
++"Statement ending balance": "对账单期末余额",
++"Step added": "步骤已添加",
++"Stock adjusted": "库存已调整",
++"System accounts are used by invoices, bills and sales tax, so they can be renamed but not removed.": "系统科目被发票、账单和销售税使用,可以改名但不能删除。",
++"Team updated": "团队已更新",
++"This cannot be undone.": "此操作无法撤销。",
++"This permanently deletes the attachment.": "这会永久删除这个附件。",
++"This posts an equal and opposite entry on the original date.": "这会在原日期记一笔相反的分录。",
++"This removes the imported line only. Your books are not changed.": "这只会移除导入的这一行,你的账本不会变。",
++"This report does not balance. Please check recent journal entries.": "这份报表没有平衡。请检查最近的日记账分录。",
++"This reverses the payment in the ledger and restores the balance due.": "这会在账里冲销这笔付款并恢复应付余额。",
++"To post entries into a closed year, reopen it and clear the lock date under Settings → Company.": "要往已结账的年度记账,请先重新打开该年度,并在 设置 → 公司 里清除锁账日期。",
++"Transaction added": "交易已添加",
++"Transactions": "交易",
++"Transfer saved": "转账已保存",
++"Undo": "撤销",
++"Undo reconciliation": "撤销对账",
++"Unknown report.": "未知报表。",
++"Unmatch": "取消匹配",
++"Unmatched": "未匹配",
++"Update": "更新",
++"Update password": "更新密码",
++"Use either the amount column, or the money out / money in columns.": "请用“金额”一列,或用“支出/收入”两列,二选一。",
++"VOID": "作废",
++"View invoice": "查看发票",
++"View job": "查看工程单",
++"Void expense": "作废支出",
++"Void payment": "作废付款",
++"Void this entry": "作废这条分录",
++"Voided": "已作废",
++"W-9 received": "已收到 W-9",
++"Who you paid, who has a W-9, who needs a 1099-NEC.": "你付了谁、谁有 W-9、谁需要 1099-NEC。",
++"Withdrawal / money out": "取款/支出",
++"Worker added": "工人已添加",
++"Workers & 1099": "工人和 1099",
++"Year reopened": "年度已重新打开",
++"Your role is read-only.": "你的角色是只读。",
++"at or below the reorder point": "已到或低于补货点",
++"e.g. 3 days framing": "例如:搭框架 3 天",
++"e.g. Add kitchen island": "例如:加厨房岛台",
++"e.g. Amazon": "例如:Amazon",
++"e.g. Cabinets installed": "例如:橱柜已安装",
++"e.g. Chase Checking": "例如:Chase 支票账户",
++"e.g. Customer asked on site, Dec 10": "例如:12月10日客户在现场提出",
++"e.g. Deposit 30%": "例如:订金 30%",
++"e.g. Employer payroll": "例如:雇主工资税",
++"e.g. End of day, counted with Maria": "例如:收工盘点,和 Maria 一起数的",
++"e.g. Grocery store": "例如:超市",
++"e.g. Monthly savings, or paying the credit card": "例如:每月储蓄,或还信用卡",
++"e.g. Q3 sales tax return": "例如:第三季度销售税申报",
++"e.g. Saturday counter sales": "例如:周六柜台销售",
++"e.g. Second Company LLC, or Our Family": "例如:第二家公司 LLC,或 我们家",
++"needs attention": "需要注意",
++"on file": "已收",
++"sales and payments in cash, minus deposits and cash paid out": "现金销售和现金收款,减去存银行的和现金支出",
++"waiting in Undeposited Funds": "在“未存款项”里等待",
++"· average cost": "· 平均成本",
++"· no limit": "· 不限",
++"＋ New books…": "＋ 新账本…",
++"in the drawer. Count the cash without looking at that number first, then enter what you counted.": "在钱箱里。请先别看这个数字,直接清点现金,再填你数出来的金额。",
++"Month-end": "月底",
++"invoice_payment": "收款",
++"bill_payment": "付账单",
++"cash_sale": "现金销售",
++"cash_count": "盘点",
++"cash_deposit": "存款",
++"tax_payment": "缴税",
++"credit_memo": "贷项",
++"new": "新",
++"Cash sales land in the Cash on Hand account. Card and check sales wait in Undeposited Funds until you deposit them. Everything here counts as income and sales tax is set aside for you automatically. For invoices customers pay in cash, choose Cash as the method when you record the payment.": "现金销售进“库存现金”账户。刷卡和支票销售先放在“未存款项”,等你存进银行。这里记的每一笔都算收入,销售税会自动帮你分出来。客户用现金付发票款时,记录付款时选“现金”。",
++"How it works: import a CSV from your bank (or type transactions in), let VAccounting match them to payments and expenses already in the books, create entries for anything missing, then check everything off against the statement until the difference is $0.00.": "用法:导入银行的 CSV(或手动录入交易),让 VAccounting 自动匹配账里已有的收款和支出,缺的就创建分录,然后对照对账单逐笔勾选,直到差额为 $0.00。",
++"Weekend tutoring": "周末辅导",
++"Everyone you pay by the job. Keep their W-9 on file; at $600 a year you owe them a 1099-NEC.": "你按单付钱的所有人。把他们的 W-9 存好;一年付满 $600 就要给他们开 1099-NEC。",
++"Year-end package": "年底打包",
++"Payments by check, transfer and cash all count toward the $600. Payments by credit card do not (the card company reports those). This page tracks the facts; the 1099 forms themselves are filed by you or your accountant.": "支票、转账和现金付款都计入 $600。信用卡付款不计入(由信用卡公司申报)。这个页面只记录事实,1099 表格本身由你或会计去报。",
++"W-9": "W-9",
++"W-9 date": "W-9 收到日期",
++"W-9 / TIN missing": "缺 W-9 / 税号",
++"W-9 on file": "已收 W-9",
++"File a 1099-NEC": "需要报 1099-NEC",
++"Close to $600": "快到 $600",
++"Below $600": "不到 $600",
++"Corporation (usually exempt)": "公司(通常免报)",
++"Corporation: usually no 1099 needed": "公司:通常不用报 1099",
++"Reportable (≥ $600)": "需要申报(≥ $600)",
++"Exempt (corporation)": "免报(公司)",
++"Reportable, but W-9 / TIN is missing": "需要申报,但缺 W-9 / 税号",
++"SSN or EIN (from their W-9)": "SSN 或 EIN(来自 W-9)",
++"On file": "已收",
++"over the $600 line": "已超过 $600",
++"paid $600 or more": "付了 $600 以上",
++"Track for 1099 reporting": "标记为 1099 申报对象",
++"Contractors you paid enough this year to need a 1099 form.": "今年付款够多、需要开 1099 的承包商。",
++"1099 contractors": "1099 承包商",
++"1099 Vendor Payments": "1099 供应商付款",
++"W-9 on file ": "已收 W-9",
++"Vendors and workers flagged as 1099 contractors. Payments by credit card are excluded (reported by the card processor on 1099-K).": "标记为 1099 承包商的供应商和工人。信用卡付款不计入(由刷卡公司用 1099-K 申报)。",
++"Profit & loss, balance sheet, 1099 list, worker payments, jobs and the full journal in one workbook.": "利润表、资产负债表、1099 名单、工人付款、工程单和完整日记账,都在一个 Excel 里。",
++"Recorded as this job's wage cost and added to the worker's yearly total for their 1099. Withholding and payroll tax filing are not calculated here.": "记为这一单的人工成本,同时计入该工人全年合计(用于 1099)。代扣税和工资税申报不在这里计算。",
++"Take photo of receipt": "拍收据照片",
++"Photo ready": "照片已就绪",
++"Receipt saved": "收据已保存",
++"Latest progress": "最新进度",
++"Change order": "变更单",
++"Job summary": "工程摘要",
++"Retainage held": "被扣的保留金",
++"Customer said yes": "客户同意了",
++"Create job from estimate": "从报价单创建工程单"
++};
++(function () {
++const ZH = window.ZH;
++
++const T = (x) => (ZH[x] !== undefined ? ZH[x] : x);
++const SRC = { manual: "手动", invoice: "发票", bill: "账单", expense: "支出", invoice_payment: "收款", bill_payment: "付账单", income: "收入", transfer: "转账", cash_sale: "现金销售", deposit: "存款", cash_count: "盘点", tax_payment: "缴税", credit_memo: "贷项", adjust: "调整", close: "结账", void: "作废" };
++const Tn = (x) => { const k = String(x).trim(); return ZH[k] !== undefined ? ZH[k] : null; };
++window.ZH_PATTERNS = [
++  [/^(\d\d\/\d\d\/\d{4}) · (.+)$/, (d, r) => { const x = window.ZH_TR && window.ZH_TR(r); return x ? `${d} · ${x}` : null; }],
++  [/^Deposit of (cash|card\/check receipts) to (.+) — (.+)$/, (k, a, r) => `${k === "cash" ? "现金" : "刷卡/支票收款"}存入 ${T(a)} — ${r.replace(/^Slip (\d+)$/, "存款单 $1").replace("Card batch", "刷卡批次")}`],
++  [/^Net (\d+) ·$/, (n) => `${n} 天付款 ·`],
++  [/^(.+) \((owed)\)$/, (a) => (Tn(a) ? `${T(a)}(欠款)` : null)],
++  [/^#(\d+) (\w+)$/, (n, k) => (SRC[k] ? `#${n} ${SRC[k]}` : null)],
++  [/^(\d{3,4}) · (.+)$/, (c, n) => (Tn(n) ? `${c} · ${Tn(n)}` : null)],
++  [/^(Annual|Monthly) budget for (.+)$/, (k, n) => (k === "Annual" ? "年度预算:" : "每月预算:") + T(n)],
++  [/^Annual budget — fiscal year starting (\d+)$/, (y) => `年度预算 — 财年开始于 ${y}`],
++  [/^(.+) (\d+)% of budget$/, (n, p) => `${T(n)} 占预算 ${p}%`],
++  [/^(.+) is at (\d+)% of its monthly budget\.$/, (n, p) => `${T(n)} 已用到每月预算的 ${p}%。`],
++  [/^(.+) has used all of its (\$[\d,.]+) budget this month\.$/, (n, a) => `${T(n)} 已用完本月 ${a} 的预算。`],
++  [/^(.+) is over budget: spent (\$[\d,.]+) of (\$[\d,.]+)\.$/, (n, a, b) => `${T(n)} 超预算了:花了 ${a},预算 ${b}。`],
++  [/^(\w{3}) (revenue|expenses) (\$[\d,.-]+)$/, (m, k, v) => (Tn(m) ? `${T(m)}${k === "revenue" ? "收入" : "支出"} ${v}` : null)],
++  [/^(\d+)% complete$/, (p) => `已完成 ${p}%`],
++  [/^(\$[\d,.]+) still to bill$/, (v) => `还有 ${v} 没开票`],
++  [/^(\$[\d,.]+) earned$/, (v) => `已完成价值 ${v}`],
++  [/^(\$[\d,.]+) of (\$[\d,.]+)$/, (a, b) => `${a} / ${b}`],
++  [/^(\$[\d,.]+) from cash$/, (v) => `其中现金 ${v}`],
++  [/^· (\$[\d,.]+) from cash$/, (v) => `· 其中现金 ${v}`],
++  [/^(\$[\d,.]+) from undeposited$/, (v) => `其中未存款项 ${v}`],
++  [/^· (\$[\d,.]+) from undeposited$/, (v) => `· 其中未存款项 ${v}`],
++  [/^(\$[\d,.]+) in this view$/, (v) => `当前视图合计 ${v}`],
++  [/^(\$[\d,.]+) in this period$/, (v) => `本期合计 ${v}`],
++  [/^(\$[\d,.]+) overdue$/, (v) => `逾期 ${v}`],
++  [/^· (\$[\d,.]+) overdue$/, (v) => `· 逾期 ${v}`],
++  [/^(\$[\d,.]+) overdue · (\d+) days late$/, (v, d) => `逾期 ${v} · 已晚 ${d} 天`],
++  [/^(\$[\d,.]+) billed but unpaid(?: · (\$[\d,.]+) retainage held)?$/, (v, r) => `已开票未付 ${v}` + (r ? ` · 保留金 ${r}` : "")],
++  [/^(\$[\d,.]+) spent of (\$[\d,.]+) budgeted$/, (a, b) => `已花 ${a},预算 ${b}`],
++  [/^(\$[\d,.]+) owned − (\$[\d,.]+) owed$/, (a, b) => `拥有 ${a} − 欠 ${b}`],
++  [/^(\$[\d,.]+) product · (\$[\d,.]+) bills · (\$[\d,.]+) expenses$/, (a, b, c) => `商品 ${a} · 账单 ${b} · 支出 ${c}`],
++  [/^of (\$[\d,.]+) · (\$[\d,.]+) left$/, (a, b) => `共 ${a} · 剩 ${b}`],
++  [/^of (\$[\d,.]+) · (\$[\d,.]+) over$/, (a, b) => `共 ${a} · 超 ${b}`],
++  [/^of (\$[\d,.]+)$/, (a) => `共 ${a}`],
++  [/^original (\$[\d,.]+) · now (\$[\d,.]+)$/, (a, b) => `原合同 ${a} · 现在 ${b}`],
++  [/^(\d+) bill\(s\) totaling (\$[\d,.]+) are due in the next (\d+) days\.$/, (n, v, d) => `有 ${n} 张账单共 ${v},将在未来 ${d} 天内到期。`],
++  [/^(\d+) overdue invoice\(s\) totaling (\$[\d,.]+); the oldest is (\d+) days late\.$/, (n, v, d) => `有 ${n} 张逾期发票共 ${v};最久的已逾期 ${d} 天。`],
++  [/^(\d+) (?:1099 )?vendor\(s\) have no tax ID on file\.$/, (n) => `有 ${n} 个 1099 供应商没有填税号。`],
++  [/^(\d+) deposit\(s\) totaling (\$[\d,.]+) are older than (\d+) days and not matched to a bank statement line\. Import your bank statement \(Banking\) or check the deposit slips\.$/, (n, v, d) => `有 ${n} 笔存款共 ${v},超过 ${d} 天还没和银行对账单对上。请导入银行对账单(银行),或核对存款单。`],
++  [/^The drawer was short in (\d+) count\(s\) in the last (\d+) days \(total (\$[\d,.]+)\)\.$/, (n, d, v) => `最近 ${d} 天里有 ${n} 次盘点钱箱短款,共 ${v}。`],
++  [/^You are holding (\$[\d,.]+) of sales tax that belongs to the state\.$/, (v) => `你手里有 ${v} 销售税,是要交给州政府的。`],
++  [/^About (\$[\d,.]+) of finished work has not been billed\. Bill the next step\.$/, (v) => `大约 ${v} 已完成的工程还没开票。请为下一步开票。`],
++  [/^Job "(.+)": about (\$[\d,.]+) of finished work has not been billed yet\.$/, (j, v) => `工程单“${j}”:约 ${v} 已完成的工程还没开票。`],
++  [/^Job "(.+)": "(.+)" was due to be billed and has not been\.$/, (j, s) => `工程单“${j}”:“${s}”该开票了,还没开。`],
++  [/^Job "(.+)": costs (\$[\d,.]+) are over the (\$[\d,.]+) budget\.$/, (j, a, b) => `工程单“${j}”:成本 ${a} 已超过预算 ${b}。`],
++  [/^Scheduled (\$[\d,.]+) of (\$[\d,.]+)( — the steps do not add up to the contract yet)?\. Nothing is booked as income until you bill a step\.$/, (a, b, x) => `已安排 ${a} / 合同 ${b}${x ? " — 步骤合计和合同还对不上" : ""}。你为某一步开票之前,不会记任何收入。`],
++  [/^Scheduled (\$[\d,.]+) of (\$[\d,.]+)\.? ?(— the steps do not add up to the contract yet\.)? ?Nothing is booked as income until you bill a step\.$/, (a, b, x) => `已安排 ${a} / 合同 ${b}${x ? " — 步骤合计和合同还对不上" : ""}。你为某一步开票之前,不会记任何收入。`],
++  [/^(\d+) entries · Net posted revenue (.+) · Net posted expense (.+) · Net income (.+)$/, (n, r, e, i) => `${n} 条分录 · 净收入 ${r} · 净支出 ${e} · 净利润 ${i}`],
++  [/^(\d+) entries shown \(most recent (\d+) max\)$/, (n, m) => `显示 ${n} 条(最多显示最近 ${m} 条)`],
++  [/^(\d+) invoices · (\$[\d,.]+) outstanding$/, (n, v) => `${n} 张发票 · 未收 ${v}`],
++  [/^(\d+) bills · (\$[\d,.]+) to pay$/, (n, v) => `${n} 张账单 · 待付 ${v}`],
++  [/^(\d+) stocked products · moving-average cost$/, (n) => `${n} 种库存商品 · 移动平均成本`],
++  [/^(\d+) active$/, (n) => `${n} 个启用`],
++  [/^(\d+) items$/, (n) => `${n} 项`],
++  [/^Files \((\d+)\)$/, (n) => `文件 (${n})`],
++  [/^Every (\d+) weeks$/, (n) => `每 ${n} 周`],
++  [/^Net (\d+)$/, (n) => `${n} 天付款`],
++  [/^Last (\d+) months$/, (n) => `最近 ${n} 个月`],
++  [/^Latest (\d+) events$/, (n) => `最近 ${n} 条记录`],
++  [/^(\d+)d$/, (n) => `${n}天`],
++  [/^as of (\d+\/\d+\/\d+)$/, (d) => `截至 ${d}`],
++  [/^As of (\d{4}-\d\d-\d\d)$/, (d) => `截至 ${d}`],
++  [/^As of (\d{4}-\d\d-\d\d) \(days past due\)$/, (d) => `截至 ${d}(逾期天数)`],
++  [/^(\d{4}-\d\d-\d\d) to (\d{4}-\d\d-\d\d)(.*)$/, (a, b, r) => `${a} 至 ${b}${r ? r.replace(" · bank accounts only", " · 仅银行账户").replace(/^ · Sales Tax Payable balance now: (.+)$/, " · 应付销售税当前余额:$1") : ""}`],
++  [/^(\w+) (\d{4})$/, (m, y) => (ZH[m] ? `${y}年${ZH[m]}` : null)],
++  [/^vs (\w+) ?(\d{4})?$/, (m, y) => `对比 ${ZH[m] ? ZH[m] : m}${y ? " " + y : ""}`],
++  [/^So far this month \(through (.+)\)\.( Comparisons use the same days of the earlier months?\.)?$/, (d, c) => `本月截至 ${d}。${c ? "对比使用前几个月的同一天范围。" : ""}`],
++  [/^Good (morning|afternoon|evening), (.+)$/, (p, n) => ({ morning: "早上好", afternoon: "下午好", evening: "晚上好" }[p]) + "," + n],
++  [/^Balance due (\$[\d,.]+)\. Partial payments are fine\.$/, (v) => `应付余额 ${v}。可以分次付款。`],
++  [/^Reduces the balance due by up to (\$[\d,.]+)\. Revenue and sales tax are reduced in proportion to the invoice\. Void the credit from the payments list to undo it\.$/, (v) => `最多可减少应付余额 ${v}。收入和销售税会按发票比例同步减少。要撤销,请在付款列表里作废这笔贷项。`],
++  [/^Reduces what you owe the state \(Sales Tax Payable\) and your bank balance\. Currently owed: (\$[\d,.]+)\.$/, (v) => `会减少你欠州政府的销售税(应付销售税)和银行余额。目前欠:${v}。`],
++  [/^(Card|Cash|Check|Bank transfer|Wire|ACH|Other) (\$[\d,.]+)$/, (k, v) => `${T(k)} ${v}`],
++  [/^(Cash drawer|Card \/ check receipts) \((\$[\d,.]+)\)$/, (k, v) => `${T(k)} (${v})`],
++  [/^Customer pays (\$[\d,.]+)$/, (v) => `客户付 ${v}`],
++  [/^Debits (\$[\d,.]+) · Credits (\$[\d,.]+)$/, (a, b) => `借方 ${a} · 贷方 ${b}`],
++  [/^Default \((\d+)\)$/, (n) => `默认 (${n})`],
++  [/^Estimate (EST-\d+)$/, (n) => `报价单 ${n}`],
++  [/^Invoice (INV-\d+)$/, (n) => `发票 ${n}`],
++  [/^Invoice (INV-\d+) — (.+)$/, (n, c) => `发票 ${n} — ${c}`],
++  [/^Bill (BILL-\d+) — (.+)$/, (n, c) => `账单 ${n} — ${c}`],
++  [/^Payment on (INV-\d+) — (.+)$/, (n, c) => `收到 ${n} 的付款 — ${c}`],
++  [/^Payment of (BILL-\d+) — (.+)$/, (n, c) => `支付 ${n} — ${c}`],
++  [/^Record payment — (INV-\d+)$/, (n) => `记录付款 — ${n}`],
++  [/^Issue credit — (INV-\d+)$/, (n) => `开贷项 — ${n}`],
++  [/^(\d+) in stock$/, (n) => `库存 ${n}`],
++  [/^(.+) · (\d+) in stock$/, (n, q) => `${n} · 库存 ${q}`],
++  [/^Statement: (.+)$/, (n) => `对账单:${n}`],
++  [/^Edit (.+)$/, (n) => `编辑 ${n}`],
++  [/^Job summary — (.+)$/, (n) => `工程摘要 — ${n}`],
++  [/^Change order (\S+): (.+)$/, (d, n) => `变更单 ${d}:${n}`],
++  [/^Latest progress: (\d+)% complete as of (\S+)( — .+)?\.$/, (p, d, n) => `最新进度:截至 ${d} 已完成 ${p}%${n || ""}。`],
++  [/^Retainage held \((\d+(?:\.\d+)?)%\)$/, (p) => `被扣的保留金 (${p}%)`],
++  [/^Year-end package (\d+) \(Excel\)$/, (y) => `${y} 年底打包 (Excel)`],
++  [/^Paid in (\d{4})$/, (y) => `${y} 年已付`],
++  [/^Payments in (\d{4})$/, (y) => `${y} 年付款记录`],
++  [/^No payments in (\d{4})$/, (y) => `${y} 年没有付款记录`],
++  [/^(\$[\d,.]+) until \$600$/, (v) => `距 $600 还差 ${v}`],
++  [/^(\d+) (?:\d+ )?Vendor Payments — (\d{4})$/, (n, y) => `${y} 年 1099 供应商付款`],
++  [/^1099 Vendor Payments — (\d{4})$/, (y) => `${y} 年 1099 供应商付款`],
++  [/^Photo ready: (.+) \((\d+) KB\)$/, (n, k) => `照片已就绪:${n}(${k} KB)`],
++  [/^No files yet\. Attach receipts, contracts or PDFs \(up to (\d+) MB each\)\.$/, (n) => `还没有文件。可以附上收据、合同或 PDF(每个最大 ${n} MB)。`],
++  [/^expected (\$[\d,.]+), counted (\$[\d,.]+)$/, (a, b) => `应有 ${a},实数 ${b}`],
++  [/^· expected (\$[\d,.]+), counted (\$[\d,.]+)$/, (a, b) => `· 应有 ${a},实数 ${b}`],
++  [/^includes (\$[\d,.]+) sales tax$/, (v) => `含销售税 ${v}`],
++  [/^(Sales tax|Tax) (\$[\d,.]+)$/, (k, v) => `${T(k)} ${v}`],
++  [/^due (\S+)$/, (d) => `到期 ${d}`],
++  [/^next due (\S+)$/, (d) => `下次到期 ${d}`],
++  [/^(.+) \((approved|pending)\)$/, (a, s) => `${a}(${s === "approved" ? "已批准" : "等客户确认"})`],
++  [/^· (.+) \((approved|pending)\)$/, (a, s) => `· ${a}(${s === "approved" ? "已批准" : "等客户确认"})`],
++  [/^(.+) · Thursday, December (\d+), (\d+)$/, (n, d, y) => `${n} · ${y}年12月${d}日 星期四`],
++  [/^(.+), (.+)(?:, (.+))*$/, null],
++  [/^(.+) — (.+)$/, (a, b) => { const x = T(a), y = T(b); return x !== a || y !== b ? `${x} — ${y}` : null; }],
++];
++// comma-separated account lists in the journal ("Checking, Accounts Receivable")
++window.ZH_PATTERNS.splice(window.ZH_PATTERNS.findIndex((p) => p[1] === null), 1, [/^(.+, .+)$/, (s) => { const parts = s.split(", "); return parts.every((p) => Tn(p)) ? parts.map(T).join("、") : null; }]);
++})();
+diff --git a/VAccounting/static/i18n.js b/VAccounting/static/i18n.js
+new file mode 100644
+index 0000000..8b78648
+--- /dev/null
++++ b/VAccounting/static/i18n.js
+@@ -0,0 +1,53 @@
++"use strict";
++/* English / 中文 switch. The app is written in English; in Chinese mode every piece of text that has an entry in
++   ZH (exact phrase) or ZH_PATTERNS (phrase with numbers/names in it) is replaced on screen. Anything without an entry stays in English. */
++const LANG = (() => { try { return localStorage.getItem("vacc_lang") || "en"; } catch (e) { return "en"; } })();
++if (LANG === "zh") document.documentElement.lang = "zh-CN";
++(function () {
++  const ZH = window.ZH || {}, PAT = window.ZH_PATTERNS || [];
++  const tr = (t) => {
++    const k = t.trim();
++    if (!k) return null;
++    if (ZH[k] !== undefined) return t.replace(k, () => ZH[k]);
++    for (const [re, fn] of PAT) { const m = k.match(re); if (m) { const r = fn(...m.slice(1)); if (r) return t.replace(k, () => r); } }
++    return null;
++  };
++  window.ZH_TR = tr;
++  const ATTRS = ["placeholder", "title", "aria-label"];
++  let busy = false;
++  function walk(root) {
++    if (LANG !== "zh" || !root) return;
++    busy = true;
++    try {
++      if (root.nodeType === 3) { const v = tr(root.nodeValue); if (v !== null) root.nodeValue = v; return; }
++      if (root.nodeType !== 1) return;
++      const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: (n) => (n.parentNode && /^(SCRIPT|STYLE|TEXTAREA)$/.test(n.parentNode.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) });
++      let n; while ((n = tw.nextNode())) { const v = tr(n.nodeValue); if (v !== null) n.nodeValue = v; }
++      const els = root.querySelectorAll ? [root, ...root.querySelectorAll("[placeholder],[title],[aria-label]")] : [];
++      els.forEach((el) => ATTRS.forEach((a) => { if (el.hasAttribute && el.hasAttribute(a)) { const v = tr(el.getAttribute(a)); if (v !== null) el.setAttribute(a, v); } }));
++    } finally { busy = false; }
++  }
++  function switcher() {
++    const me = document.querySelector(".side .me");
++    if (!me || me.querySelector(".lang-switch")) return;
++    const d = document.createElement("div"); d.className = "lang-switch";
++    d.innerHTML = `<button data-lang="en" class="${LANG === "en" ? "on" : ""}">English</button><button data-lang="zh" class="${LANG === "zh" ? "on" : ""}">中文</button>`;
++    me.insertBefore(d, me.firstChild);
++  }
++  document.addEventListener("click", (e) => {
++    const b = e.target.closest("[data-lang]");
++    if (!b) return;
++    try { localStorage.setItem("vacc_lang", b.dataset.lang); } catch (x) {}
++    location.reload();
++  });
++  let queued = false;
++  new MutationObserver((muts) => {
++    if (busy) return;
++    switcher();
++    if (LANG !== "zh" || queued) return;
++    queued = true;
++    requestAnimationFrame(() => { queued = false; muts.forEach((m) => { if (m.type === "childList") m.addedNodes.forEach(walk); else if (m.type === "characterData") walk(m.target); }); walk(document.body); });
++  }).observe(document.body, { childList: true, subtree: true, characterData: true });
++  window.addEventListener("DOMContentLoaded", () => { switcher(); walk(document.body); });
++  switcher(); walk(document.body);
++})();
+diff --git a/VAccounting/static/icon-192.png b/VAccounting/static/icon-192.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..1914292780953605788de4e700a507d99ff5e3f8
+GIT binary patch
+literal 864
+zcmeAS@N?(olHy`uVBq!ia0y~yU^oE6983%h40rea4q#wlR`+yq45^5Fd;4PV<tPz{
+ziw$wyCI|HA`iPb|@|HM?UiseQ=G1XKc~Xx2@qLl6tBXEAT&w)s;`6)1$Nj~3T>o8d
+z&tcEe;o_jeq$DWN+2FzAqNE_iIFWWjpZtG)X_%fLzs~0C@8|2o|2@@K_cv(7XKzO8
+z_5JqyZa=(tY;&jVrOH&Mwa=d3o*w^trrt@Gs3RpB|Btgo-Oq?-QWCrnJVV+EL~oXm
+z0@H=LcE)D*ABr}zTP^9-wmqWsG2+>!onQYOtXEm!JmdAVqM2ULr#8st=*?X?@v}6e
+z?U|dG4IAasdP`WoFlaCRd`b=_WRfP%@UfqEe(ruz#=DvCF1`EAm88wIYi3EE>H=wx
+z=lfZ{Y}=W)tUh}qGvnX0F;>raUHr+-_;+T>x)lB|?5}ptLk-;5?;D@ZJ6Zp3qWk_w
+z55o8|-tE%c?EdZ=kB8OnNL_`OZ*t}~Ecq<3oIhjTY}UH$jm^UBCe!<>pS-@wj1oD0
+zq7&3VU$#6Y=V7J(^+Ch4T^rr+9Y4%8%lo)or9VH1hn4nCQ-zmn(w8?Z*}Upz!?Rt5
+z{WSu?jJ?Ya7v{)MD4BO^quIqd=e{vU9=4hKmif`j9+ngi+y03S?>_(i9R76fxey2Q
+zr3!OD-}-0xPtCma7^AQ60(0}D%g#xCo9EzmE{RS3Lca5f6OotXgil<Fyzz#m>a$<R
+zW@-M8t(+)9he%ZK?P~r^;d`)iCjF9}lES2VMwkE7wT`5j{bXQZVDNPHb6Mw<&;$UG
+CZB4-d
+
+literal 0
+HcmV?d00001
+
+diff --git a/VAccounting/static/icon-512.png b/VAccounting/static/icon-512.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..651de8c126786fae1fa918b02acf640d53c9b5ea
+GIT binary patch
+literal 2610
+zcmeH`drVVz6vxlKy*#d<1v>=9L4ja>pwwYT2?$jg51~bf0fUGIHRw=UP+p_7MK;8U
+zqEiGy1DkH00R`ejV4z;c1UC_!RbheBst77iv8;IE(xt=w>B5p_$rAtg<$H2|zu(C@
+zpL5Q!t^9z63zjYbfQ3PUe&GNp7>=nyGM8??41m80^4qvAJ!V9u;@Ry0|FGo3CHJ{8
+z%43yZnRRikw{6Ud+~@SvCTGKJcFFf$pA{_jx?eZg&Kzi~R!i;S`I~CpX(ZhRAPfbI
+z_ws*3FzHS<SPNb^QBS0|?mSgm>rYIJ`!Zka??m(e+m`kpD64De6t{<}(R;C^&JzK=
+zbZ}&rT;1G~!vOaB&3c>#f)JCUnX&yj@j&czoi34sEJ@z<($^yN3kI-{Or7234>GGp
+ziO!?5r>N~aE2&YW1qceO$|c@3czI=wCCFAFkhd6Q&v!ECjL7DI=DER@K3s&%S;Fw6
+zFn23G{Fg5b1<{IR>p+0>7-;f-bmW38!RlIaU<{5&@0(IN%%(J>(Ejm^HlW@JYp==Z
+zQ#_Im(}ysS?;T!wAQ=Vz#hsH5HuYjY5J@z;0|S9gT}_9sd;8p_oL4&mVHZhx?GC-k
+z00Bw2N|m<Z@G^QbG+a4`!TwY!i$kFhrci6mpubq6yxHjvfo$r`u&V3=2FCFuPal9m
+z>mHqI#4`v4>lJEkc@PMeDb(6dCt#ZnjoFSxqmWM&=%TqGOL3>H86dbEqAzT+G~ezr
+zB;7Dq@LN28FS4H3iAy4yt8;R9d_-N!1L9z@Bq9JbQHt`y33FImm(dp`t&ZE}#)9Iz
+z&&Sf&bXDNcE+BdOKnyzKNS;0&13sH#q-C}`!?>eTNVY8p(e2U39)=@~w`xmgKR{%W
+z3bob*hZKeMiLLMy+}lg?q;fd5Tc;X{b%M`}CCW}8gxRbumGm(T1XyLS-ns|nAlP0-
+zTEgvhl)MFp+&I#+90+EJ@1YD9n|l_(4~Kb)+V~e$hP$=v84v|19L|M6y_u4JhXuV~
+zs*YM&LSl<{EJQdk@kNaoC2Cz&&DxeIQz&w$7;aDZev8S14M_qfvmKs2St&7Qg8Y`Y
+zRMP4UaskQny|5U3_K>X6-`T4Wjj2*duC#!@?yR)TKud@zktjn?!2^SwgTp1W$Kspz
+z;M~(MJgD(;Cb*=kRrcM3827lHPmMEdE0%DWVBRs>5`f8KOC(dh(i=?K@_*3MDf^fX
+zBeB=bMPy}(MBs>Nj(2AX_G6mS5Z{`RGNkv{fs6!-71Lp4){lv-Q`Ms_6F70AM53f8
+zI6_^lF0FSYyVgRMVDPMVF(6PlMDSp3tf4-l0w=r`YHbS})3_Qkw<(w-kiW%1fajaf
+zgOhBE(U~5503D|*h2+<pA?CNNv`pqjdr%5V$4a|DrOF1BzOVAFpF|;SO5xBQgb|~S
+zJ+vl|bO_P==)|(D7Gpw76L$nZM$YFhl=XZFe1K)^hH;{^fyP0=!VBSGAdc(b!G&*V
+znzn2>nT$f-7L0HN&2>Kj3xL@QIrJK#oUJ&33OE=HA3~?>KgGn25pa&(=vELKJQWY-
+z)BZI^SEh;cSNWix9C{o*Ni(3?RYhjsT4k(x_Uc7nb$;D6F=0g$MJgP&n<4eKO8TYX
+zQOEKAYr98m-D>>#5ZQ1r5N?EfK$rJ|Ytsb$fYj%|Fv+#dGG>?54kT)6IY}tzU<3;u
+zIc1@o3{%lVx_LXUF)f<mZlo}g$W-(*{V)fac~;?YF$v{(W8h~xzrmjW3cTwjH8nXM
+ts=YwF>WR#Io!%8|p4<5T`@f3dfxb2{#U$~kBSHXxpilUIRhtAy{s6g5@&*6^
+
+literal 0
+HcmV?d00001
+
+diff --git a/VAccounting/static/index.html b/VAccounting/static/index.html
+index e85f134..74c7104 100644
+--- a/VAccounting/static/index.html
++++ b/VAccounting/static/index.html
+@@ -6,6 +6,12 @@
+   <title>VAccounting — Small business accounting</title>
+   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2315222b'/%3E%3Cpath d='M9 8v16M14 8v16M19 8v16M24 8v16M5 21L27 11' stroke='%235fc2a2' stroke-width='2.4' stroke-linecap='round' fill='none'/%3E%3C/svg%3E">
+   <link rel="stylesheet" href="/app.css">
++  <link rel="manifest" href="/manifest.json">
++  <meta name="theme-color" content="#15222b">
++  <meta name="mobile-web-app-capable" content="yes">
++  <meta name="apple-mobile-web-app-capable" content="yes">
++  <meta name="apple-mobile-web-app-title" content="VAccounting">
++  <link rel="apple-touch-icon" href="/icon-192.png">
+ </head>
+ <body>
+   <div id="app"><div class="spinner">Loading…</div></div>
+@@ -20,6 +26,9 @@
+   <script src="/cash.js"></script>
+   <script src="/owner.js"></script>
+   <script src="/bookkeeping.js"></script>
++  <script src="/jobs.js"></script>
++  <script src="/i18n-zh.js"></script>
++  <script src="/i18n.js"></script>
+   <script src="/main.js"></script>
+ </body>
+ </html>
+diff --git a/VAccounting/static/jobs.js b/VAccounting/static/jobs.js
+new file mode 100644
+index 0000000..edfcb50
+--- /dev/null
++++ b/VAccounting/static/jobs.js
+@@ -0,0 +1,196 @@
++"use strict";
++/* Workers & 1099, change orders, customer job statement, phone receipt entry, year-end package */
++
++// ------------------------------------------------------------------ workers & 1099
++const W_BADGE = { file_1099: ["overdue", "File a 1099-NEC"], needs_w9: ["overdue", "W-9 / TIN missing"], near: ["partial", "Close to $600"], ok: ["open", "Below $600"], exempt: ["paid", "Corporation (usually exempt)"] };
++const wBadge = (s) => `<span class="badge ${(W_BADGE[s] || ["open", s])[0]}">${esc((W_BADGE[s] || ["", s])[1])}</span>`;
++const ENTITY_LABEL = { individual: "Individual / sole proprietor", llc: "LLC", partnership: "Partnership", corporation: "Corporation" };
++
++page(/^\/workers$/, async (m, q) => {
++  const yr = Number(q.year) || new Date().getFullYear();
++  const r = await api("GET", `/workers?year=${yr}`), sm = r.summary;
++  const years = [yr + 1, yr, yr - 1, yr - 2].filter((v, i, a) => a.indexOf(v) === i && v <= new Date().getFullYear() + 1);
++  return pageTop("Workers & 1099", "Everyone you pay by the job. Keep their W-9 on file; at $600 a year you owe them a 1099-NEC.",
++    `<select data-live="workers-year" aria-label="Year">${years.map((y) => `<option ${y === yr ? "selected" : ""}>${y}</option>`).join("")}</select><a class="btn" href="#/reports/1099?year=${yr}">1099 list</a>` +
++    (can.write() ? `<button class="btn" data-act="year-end" data-year="${yr}">Year-end package (Excel)</button><button class="btn primary" data-act="new-worker">Add worker</button>` : "")) +
++    `<div class="grid c4" style="margin-bottom:18px">
++      <div class="panel kpi"><div class="t">Workers</div><div class="v">${sm.count}</div></div>
++      <div class="panel kpi"><div class="t">Paid in ${yr}</div><div class="v">${USD.format(sm.total_paid)}</div></div>
++      <div class="panel kpi"><div class="t">1099s to file</div><div class="v">${sm.to_file}</div><div class="s">paid $600 or more</div></div>
++      <div class="panel kpi"><div class="t">Missing W-9</div><div class="v ${sm.missing_w9 ? "neg" : ""}">${sm.missing_w9}</div><div class="s">get it before you pay more</div></div></div>
++    <div class="panel">${table([
++      { label: "Worker", f: (w) => `<a href="#/workers/${w.id}?year=${yr}">${esc(w.name)}</a>${w.phone ? `<div class="muted" style="font-size:12px">${esc(w.phone)}</div>` : ""}` },
++      { label: "W-9", f: (w) => (w.w9_on_file ? `<span class="badge paid">on file</span>` : '<span class="badge open">missing</span>') },
++      { label: "Paid in " + yr, m: 1, f: (w) => money(w.paid) }, { label: "of it cash", m: 1, f: (w) => (w.cash ? money(w.cash) : "—") }, { label: "Jobs", m: 1, f: (w) => w.jobs || "—" },
++      { label: "1099 status", f: (w) => wBadge(w.status) },
++    ], r.workers, { href: (w) => `#/workers/${w.id}?year=${yr}`, empty: "No workers yet. Add one here, or just pay a worker from a job and they are added for you." })}</div>
++    <p class="muted" style="font-size:13px;margin-top:14px">Payments by check, transfer and cash all count toward the $600. Payments by credit card do not (the card company reports those). This page tracks the facts; the 1099 forms themselves are filed by you or your accountant.</p>`;
++});
++LIVE["workers-year"] = (t) => { location.hash = `#/workers?year=${t.value}`; };
++
++const workerForm = (w = {}) => `<div class="grid">${F("Name", "name", w.name || "", "required")}${F("Phone", "phone", w.phone || "")}
++  ${F("SSN or EIN (from their W-9)", "tax_id", w.tin || w.tax_id || "", 'placeholder="123-45-6789" autocomplete="off"')}${FS("Type", "entity_type", Object.entries(ENTITY_LABEL).map(([k, l]) => `<option value="${k}" ${(w.entity_type || "individual") === k ? "selected" : ""}>${l}</option>`).join(""))}
++  <label class="check"><input type="checkbox" name="w9_on_file" ${w.w9_on_file ? "checked" : ""}> W-9 received</label>${F("W-9 date", "w9_date", w.w9_date || "", "", "date")}
++  <div class="span2">${F("Street address", "address", w.address || "")}</div>${F("City", "city", w.city || "")}${F("State", "state", w.state || "", 'maxlength="2"')}${F("ZIP", "zip", w.zip || "")}${F("Email", "email", w.email || "", "", "email")}
++  <div class="span2">${F("Notes", "notes", w.notes || "")}</div></div>`;
++ACT["new-worker"] = () => modal({ title: "Add a worker", body: workerForm(), wide: true, onSubmit: async (f, d) => { const r = await api("POST", "/workers", d); closeModal(); await loadRefs(); toast("Worker added"); location.hash = `#/workers/${r.id}`; } });
++ACT["edit-worker"] = async (el) => {
++  const w = await api("GET", `/workers/${el.dataset.id}`);
++  modal({ title: `Edit ${w.name}`, body: workerForm(w), wide: true, onSubmit: async (f, d) => { await api("PUT", `/workers/${w.id}`, d); closeModal(); await loadRefs(); toast("Saved"); route(); } });
++};
++
++page(/^\/workers\/(\d+)$/, async (m, q) => {
++  const yr = Number(q.year) || new Date().getFullYear();
++  const w = await api("GET", `/workers/${m[1]}?year=${yr}`);
++  const addr = [w.address, [w.city, w.state].filter(Boolean).join(", ") + (w.zip ? " " + w.zip : "")].filter((x) => x && x.trim()).map(esc).join("<br>");
++  return pageTop(w.name, `${ENTITY_LABEL[w.entity_type] || ""} · ${wBadge(w.status)}`, `<a class="btn" href="#/workers?year=${yr}">Back</a>${can.write() ? `<button class="btn" data-act="edit-worker" data-id="${w.id}">Edit / W-9</button>` : ""}`) +
++    `<div class="grid c4" style="margin-bottom:18px">
++      <div class="panel kpi"><div class="t">Paid in ${yr}</div><div class="v">${USD.format(w.paid)}</div><div class="s">${w.paid >= 600 ? "over the $600 line" : USD.format(Math.max(0, 600 - w.paid)) + " until $600"}</div></div>
++      <div class="panel kpi"><div class="t">Paid in cash</div><div class="v">${USD.format(w.cash)}</div></div>
++      <div class="panel kpi"><div class="t">W-9</div><div class="v" style="font-size:18px">${w.w9_on_file ? "On file" : "Missing"}</div><div class="s">${w.w9_date ? fmtDate(w.w9_date) : ""}</div></div>
++      <div class="panel kpi"><div class="t">SSN / EIN</div><div class="v" style="font-size:18px">${w.tin ? esc(w.tin) : "Missing"}</div></div></div>
++    <div class="grid" style="align-items:start;margin-bottom:18px">
++      <div class="panel"><div class="hd"><h2>Contact</h2></div><div class="bd">${addr || '<span class="muted">No address yet</span>'}${w.phone ? `<br>${esc(w.phone)}` : ""}${w.email ? `<br>${esc(w.email)}` : ""}${w.notes ? `<p class="muted">${esc(w.notes)}</p>` : ""}</div></div>
++      <div class="panel"><div class="hd"><h2>By job</h2></div>${table([{ label: "Job", f: (x) => esc(x.job) }, { label: "Paid", m: 1, f: (x) => money(x.amount) }], w.by_job, { empty: "No payments in " + yr })}</div></div>
++    <div class="panel"><div class="hd"><h2>Payments in ${yr}</h2></div>${table([
++      { label: "Date", f: (x) => fmtDate(x.date) }, { label: "Job", f: (x) => (x.project_id ? `<a href="#/projects/${x.project_id}">${esc(x.project_name)}</a>` : "—") },
++      { label: "How paid", f: (x) => esc(x.method) }, { label: "Note", f: (x) => esc(x.memo || "") }, { label: "Amount", m: 1, f: (x) => (x.voided ? `<s>${money(x.amount)}</s>` : money(x.amount)) },
++    ], w.payments, { empty: "No payments in " + yr })}</div>`;
++});
++
++// ------------------------------------------------------------------ change orders (used on the job page)
++function changesPanel(p) {
++  const w = can.write();
++  return `<div class="panel" style="margin-bottom:18px"><div class="hd"><h2>Change orders</h2><span class="row">${p.changes.length ? `<span class="muted">original ${USD.format(p.original_contract)} · now ${USD.format(p.contract)}</span>` : ""}${w ? `<button class="btn sm" data-act="add-change" data-id="${p.id}">Add change</button>` : ""}</span></div>${table([
++    { label: "Date", f: (x) => fmtDate(x.date) }, { label: "What changed", f: (x) => `${esc(x.label)}${x.reason ? `<div class="muted" style="font-size:12px">${esc(x.reason)}</div>` : ""}` },
++    { label: "Amount", m: 1, f: (x) => `<span class="${x.amount < 0 ? "neg" : ""}">${x.amount > 0 ? "+" : ""}${money(x.amount)}</span>` },
++    { label: "Status", f: (x) => (x.status === "approved" ? '<span class="badge paid">approved</span>' : '<span class="badge partial">waiting for customer</span>') },
++    { label: "", f: (x) => (w ? `${x.status === "pending" ? `<button class="btn sm primary" data-act="approve-change" data-id="${x.id}">Approved</button> ` : ""}<button class="btn sm" data-act="del-change" data-id="${x.id}">Remove</button>` : "") },
++  ], p.changes, { empty: "No changes. When the customer adds or removes work, record it here so the contract and the paper trail stay right." })}</div>`;
++}
++ACT["add-change"] = (el) => modal({
++  title: "Add a change order",
++  body: `<div class="grid">${F("What changed", "label", "", 'required placeholder="e.g. Add kitchen island"')}${F("Date", "date", today(), "required", "date")}
++    ${F("Amount (use − to remove work)", "amount", "", 'required step="0.01"', "number")}${FS("Customer agreed?", "status", '<option value="approved">Yes, approved</option><option value="pending">Not yet</option>')}
++    <div class="span2">${F("Reason / who asked", "reason", "", 'placeholder="e.g. Customer asked on site, Dec 10"')}</div>
++    <label class="check span2"><input type="checkbox" name="add_step" checked> Add a payment step for this extra work</label></div>`,
++  onSubmit: async (f, d) => { await api("POST", `/projects/${el.dataset.id}/changes`, d); closeModal(); toast("Change recorded"); route(); },
++});
++ACT["approve-change"] = async (el) => { await api("POST", `/changes/${el.dataset.id}/approve`, {}); toast("Contract updated"); route(); };
++ACT["del-change"] = async (el) => { if (!(await confirmBox("Remove this change?", "If it was approved, the contract goes back by that amount.", "Remove"))) return; await api("DELETE", `/changes/${el.dataset.id}`); route(); };
++
++// ------------------------------------------------------------------ estimate -> job
++const STEP_PRESETS = {
++  "30-40-30": [["Deposit", "deposit", 30], ["Progress payment", "progress", 40], ["Final payment", "final", 30]],
++  "50-50": [["Deposit", "deposit", 50], ["Final payment", "final", 50]],
++  "33-33-34": [["Deposit", "deposit", 33], ["Progress payment", "progress", 33], ["Final payment", "final", 34]],
++  none: [],
++};
++ACT["est-job"] = (el) => modal({
++  title: "Customer said yes: create the job",
++  body: `<p style="margin-top:0">This makes a job with the contract amount from the estimate and a payment schedule. Nothing is booked as income until you bill a step.</p>
++    <div class="grid">${F("Start date", "start_date", "", "", "date")}${FS("Payment steps", "preset", '<option value="30-40-30">30% deposit · 40% progress · 30% final</option><option value="50-50">50% deposit · 50% final</option><option value="33-33-34">Thirds</option><option value="none">I will add steps later</option>')}</div>`,
++  submit: "Create job",
++  onSubmit: async (f, d) => {
++    const steps = STEP_PRESETS[d.preset].map(([label, kind, percent]) => ({ label, kind, percent }));
++    const r = await api("POST", `/estimates/${el.dataset.id}/to-job`, { start_date: d.start_date || null, steps });
++    closeModal(); await loadRefs(); toast("Job created"); location.hash = `#/projects/${r.project_id}`;
++  },
++});
++
++// ------------------------------------------------------------------ customer-facing job statement (print / save as PDF)
++page(/^\/projects\/(\d+)\/statement$/, async (m) => {
++  const p = await api("GET", `/projects/${m[1]}`), co = S.company;
++  const owed = p.invoices.filter((i) => !i.voided && i.status !== "void" && i.balance > 0).reduce((s, i) => s + i.balance, 0);
++  return pageTop(`Statement: ${p.name}`, "", `<a class="btn" href="#/projects/${p.id}">Back</a><button class="btn primary" data-act="print">Print / PDF</button>`) + `<div class="doc">
++    <div class="head"><div><div class="title">Job statement</div><div style="margin-top:14px"><strong>${esc(co.legal_name || co.name)}</strong><br>${addrLines(co)}${co.phone ? `<br>${esc(co.phone)}` : ""}${co.email ? `<br>${esc(co.email)}` : ""}</div></div>
++      <div style="text-align:right"><table class="meta" style="margin-left:auto"><tr><td>Date</td><td>${fmtDate(today())}</td></tr><tr><td>Job</td><td>${esc(p.name)}</td></tr>${p.address ? `<tr><td>Site</td><td>${esc(p.address)}</td></tr>` : ""}<tr><td>Done</td><td>${p.percent_complete}%</td></tr></table></div></div>
++    <div style="margin-bottom:22px"><div class="muted">Prepared for</div><strong>${esc(p.customer_name || "")}</strong></div>
++    <table class="items"><thead><tr><th>Contract</th><th class="m">Amount</th></tr></thead><tbody>
++      <tr><td>Original contract</td><td class="m">${money(p.original_contract)}</td></tr>
++      ${p.changes.filter((x) => x.status === "approved").map((x) => `<tr><td>Change order ${fmtDate(x.date)}: ${esc(x.label)}</td><td class="m">${x.amount > 0 ? "+" : ""}${money(x.amount)}</td></tr>`).join("")}
++      <tr><td><strong>Current contract total</strong></td><td class="m"><strong>${money(p.contract)}</strong></td></tr></tbody></table>
++    <table class="items" style="margin-top:18px"><thead><tr><th>Payment schedule</th><th>Status</th><th class="m">Amount</th><th class="m">Paid</th></tr></thead><tbody>
++      ${p.milestones.map((x) => `<tr><td>${esc(x.label)}${x.invoice_no ? ` <span class="muted">(${esc(x.invoice_no)})</span>` : ""}${x.due_date && !x.billed ? ` <span class="muted">due ${fmtDate(x.due_date)}</span>` : ""}</td><td>${x.status === "planned" || x.status === "overdue" ? "to be billed" : x.status}</td><td class="m">${money(x.amount)}</td><td class="m">${x.billed ? money(x.paid) : "—"}</td></tr>`).join("") || '<tr><td colspan="4" class="muted">No payment schedule.</td></tr>'}</tbody></table>
++    <div class="totals" style="margin-top:20px"><div><span>Contract total</span><span class="num">${money(p.contract)}</span></div><div><span>Billed to date</span><span class="num">${money(p.billed)}</span></div><div><span>Paid to date</span><span class="num">−${money(p.collected)}</span></div>
++      ${p.retainage_held ? `<div><span>Retainage held (${p.retainage_pct}%)</span><span class="num">${money(p.retainage_held)}</span></div>` : ""}<div><span>Still to be billed</span><span class="num">${money(p.to_bill)}</span></div><div class="due"><span>Due now</span><span class="num">${money(owed)}</span></div></div>
++    ${p.progress.length ? `<p class="muted" style="margin-top:22px">Latest progress: ${p.progress[0].percent}% complete as of ${fmtDate(p.progress[0].date)}${p.progress[0].note ? " — " + esc(p.progress[0].note) : ""}.</p>` : ""}
++    ${co.invoice_footer ? `<p class="muted" style="margin-top:20px">${esc(co.invoice_footer)}</p>` : ""}</div>`;
++});
++
++// job context block printed under an invoice (called from the invoice page)
++function invoiceJobBlock(d) {
++  const j = d.job;
++  if (!j) return "";
++  return `<div style="margin-top:26px;border-top:1px solid var(--rule);padding-top:14px"><div class="muted" style="margin-bottom:6px">Job summary — ${esc(j.name)}${j.address ? ", " + esc(j.address) : ""}</div>
++    <table class="items"><tbody><tr><td>Original contract</td><td class="m">${money(j.original_contract)}</td></tr>${j.changes ? `<tr><td>Change orders</td><td class="m">${j.changes > 0 ? "+" : ""}${money(j.changes)}</td></tr>` : ""}
++    <tr><td><strong>Contract total</strong></td><td class="m"><strong>${money(j.contract)}</strong></td></tr><tr><td>Billed to date (including this invoice)</td><td class="m">${money(j.billed)}</td></tr>
++    <tr><td>Paid to date</td><td class="m">${money(j.collected)}</td></tr><tr><td>Remaining to be billed</td><td class="m">${money(j.to_bill)}</td></tr>${j.retainage_held ? `<tr><td>Retainage held (${j.retainage_pct}%)</td><td class="m">${money(j.retainage_held)}</td></tr>` : ""}</tbody></table></div>`;
++}
++
++// ------------------------------------------------------------------ phone receipt entry
++const SNAP = { job: "", pay: "", cat: "" };
++page(/^\/snap$/, async () => {
++  const home = isHome();
++  const exp = acct.expense(), pay = acct.pay();
++  if (!SNAP.pay) SNAP.pay = String((pay.find((a) => a.subtype === "creditcard") || pay[0] || {}).id || "");
++  const recent = (await api("GET", "/expenses?limit=6").catch(() => [])).slice(0, 6);
++  return pageTop("Snap a receipt", "Take a photo, type the amount, done. Works on your phone.") + `<div class="snap"><form data-form="snap" class="stack" autocomplete="off">
++    <label class="snap-photo"><input type="file" name="photo" accept="image/*" capture="environment"><span>📷 Take photo of receipt</span></label>
++    <div id="snap-preview" class="muted"></div>
++    ${F("Amount", "amount", "", 'required inputmode="decimal" step="0.01" min="0.01" placeholder="0.00" class="snap-amount"', "number")}
++    ${F("Paid to", "payee", "", 'list="snap-payees" placeholder="Store or person"')}<datalist id="snap-payees">${S.vendors.map((v) => `<option value="${esc(v.name)}">`).join("")}</datalist>
++    ${FS("What for", "account_id", opts(exp, "id", acctLabel, SNAP.cat, "Choose…"), "required")}
++    ${FS("Paid with", "pay_account_id", opts(pay, "id", acctLabel, SNAP.pay), "required")}
++    ${home ? "" : projectSel(SNAP.job)}${F("Date", "date", today(), "required", "date")}${F("Note", "memo", "", 'placeholder="optional"')}
++    <button class="btn primary snap-go" type="submit">Save receipt</button></form>
++    ${recent.length ? `<h2 style="margin:22px 0 8px">Just saved</h2>${recent.map((e) => `<div class="snap-recent"><span>${fmtDate(e.date)} · ${esc(e.payee_name || e.category)}</span><strong>${money(e.amount)}</strong></div>`).join("")}` : ""}</div>`;
++});
++LIVE["snap-photo"] = () => {};
++document.addEventListener("change", (e) => {
++  const inp = e.target.closest(".snap-photo input");
++  if (!inp) return;
++  const f = inp.files[0];
++  $("#snap-preview").textContent = f ? `Photo ready: ${f.name} (${Math.round(f.size / 1024)} KB)` : "";
++});
++// shrink big phone photos (often 4-8 MB) to a sharp 1600 px JPEG so they fit the 5 MB limit
++async function shrinkPhoto(file) {
++  if (!file || !file.type.startsWith("image/") || /heic|heif/i.test(file.type + file.name)) return file;
++  try {
++    const bmp = await createImageBitmap(file), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
++    const cv = document.createElement("canvas"); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
++    cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
++    const blob = await new Promise((r) => cv.toBlob(r, "image/jpeg", 0.82));
++    return blob ? new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", { type: "image/jpeg" }) : file;
++  } catch (e) { return file; }
++}
++const fileToB64 = (file) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.onerror = rej; r.readAsDataURL(file); });
++FORMS.snap = async (f, d) => {
++  const photo = f.querySelector("input[name=photo]").files[0];
++  delete d.photo;
++  const body = Object.assign({}, d, { project_id: d.project_id || null });
++  const r = await api("POST", "/expenses", body);
++  let note = "Receipt saved";
++  if (photo) {
++    try {
++      const small = await shrinkPhoto(photo);
++      await api("POST", "/attachments", { entity: "expense", entity_id: r.id, filename: small.name || "receipt.jpg", mime: small.type, data: await fileToB64(small) });
++    } catch (e) { note = "Saved, but the photo could not be attached: " + e.message; }
++  }
++  SNAP.job = d.project_id || ""; SNAP.pay = d.pay_account_id; SNAP.cat = d.account_id;
++  toast(note); route();
++};
++
++// ------------------------------------------------------------------ year-end package
++async function downloadFile(url, name) {
++  const res = await fetch(url, { credentials: "same-origin", headers: bookHdr() });
++  if (!res.ok) { let m = "Download failed"; try { m = (await res.json()).error || m; } catch (e) {} throw new Error(m); }
++  const a = document.createElement("a"); a.href = URL.createObjectURL(await res.blob()); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
++}
++ACT["year-end"] = async (el) => { const y = el.dataset.year || new Date().getFullYear() - (new Date().getMonth() < 3 ? 1 : 0); await downloadFile(`/api/export/year-end?year=${y}`, `year-end-${y}.xlsx`); toast("Year-end package downloaded"); };
++function yearEndCard() {
++  if (!can.write()) return "";
++  const y = new Date().getFullYear() - (new Date().getMonth() < 3 ? 1 : 0);
++  return `<div><h2 style="margin-bottom:10px">Hand it to your accountant</h2><div class="report-grid"><a class="report-card" href="#" data-act="year-end" data-year="${y}"><strong>Year-end package ${y} (Excel)</strong><span>Profit & loss, balance sheet, 1099 list, worker payments, jobs and the full journal in one workbook.</span></a>
++    <a class="report-card" href="#/workers"><strong>Workers & 1099</strong><span>Who you paid, who has a W-9, who needs a 1099-NEC.</span></a></div></div>`;
++}
+diff --git a/VAccounting/static/manifest.json b/VAccounting/static/manifest.json
+new file mode 100644
+index 0000000..ef2e27c
+--- /dev/null
++++ b/VAccounting/static/manifest.json
+@@ -0,0 +1,20 @@
++{
++ "name": "VAccounting",
++ "short_name": "VAccounting",
++ "start_url": "/#/snap",
++ "display": "standalone",
++ "background_color": "#f3f4ef",
++ "theme_color": "#15222b",
++ "icons": [
++  {
++   "src": "/icon-192.png",
++   "sizes": "192x192",
++   "type": "image/png"
++  },
++  {
++   "src": "/icon-512.png",
++   "sizes": "512x512",
++   "type": "image/png"
++  }
++ ]
++}
+\ No newline at end of file
+diff --git a/VAccounting/static/more.js b/VAccounting/static/more.js
+index 32dcc45..1be5527 100644
+--- a/VAccounting/static/more.js
++++ b/VAccounting/static/more.js
+@@ -49,7 +49,7 @@ page(/^\/estimates\/(\d+)$/, async (m) => {
+   const w = can.write();
+   const acts = `<a class="btn" href="#/estimates">Back</a><button class="btn" data-act="print">Print / PDF</button>` + (w ? `${!done && d.status !== "accepted" ? `<a class="btn" href="#/estimates/${d.id}/edit">Edit</a>` : ""}
+     ${d.status === "draft" ? `<button class="btn" data-act="est-status" data-id="${d.id}" data-status="sent">Mark as sent</button>` : ""}${["sent", "expired"].includes(d.status) ? `<button class="btn" data-act="est-status" data-id="${d.id}" data-status="declined">Declined</button><button class="btn" data-act="est-status" data-id="${d.id}" data-status="accepted">Accepted</button>` : ""}
+-    ${!done ? `<button class="btn primary" data-act="est-convert" data-id="${d.id}">Convert to invoice</button><button class="btn danger" data-act="est-del" data-id="${d.id}">Delete</button>` : `<a class="btn primary" href="#/invoices/${d.invoice_id}">View invoice</a>`}` : "");
++    ${!done && !d.job_id && d.status !== "declined" ? `<button class="btn" data-act="est-job" data-id="${d.id}">Create job</button>` : ""}${d.job_id ? `<a class="btn" href="#/projects/${d.job_id}">View job</a>` : ""}${!done ? `<button class="btn primary" data-act="est-convert" data-id="${d.id}">Convert to invoice</button><button class="btn danger" data-act="est-del" data-id="${d.id}">Delete</button>` : `<a class="btn primary" href="#/invoices/${d.invoice_id}">View invoice</a>`}` : "");
+   return pageTop(`Estimate ${d.number}`, estBadge(d.status), acts) + `<div class="doc"><div class="head"><div><div class="title">Estimate</div><div style="margin-top:14px"><strong>${esc(co.legal_name || co.name)}</strong><br>${addrLines(co)}${co.email ? `<br>${esc(co.email)}` : ""}${co.phone ? `<br>${esc(co.phone)}` : ""}</div></div>
+     <div style="text-align:right"><table class="meta" style="margin-left:auto"><tr><td>Estimate #</td><td>${esc(d.number)}</td></tr><tr><td>Issued</td><td>${fmtDate(d.issue_date)}</td></tr><tr><td>Valid until</td><td>${fmtDate(d.expiry_date)}</td></tr></table></div></div>
+     <div style="margin-bottom:24px"><div class="muted">Prepared for</div><strong>${esc(d.customer_name)}</strong><br>${addrLines(d, "customer_")}${d.customer_email ? `<br>${esc(d.customer_email)}` : ""}</div>
+diff --git a/VAccounting/static/sales.js b/VAccounting/static/sales.js
+index 673a299..22a3218 100644
+--- a/VAccounting/static/sales.js
++++ b/VAccounting/static/sales.js
+@@ -85,7 +85,7 @@ page(/^\/invoices\/(\d+)$/, async (m) => {
+       ${d.items.map((i) => `<tr><td>${esc(i.description)}${i.taxable ? "" : ' <span class="muted">(non-taxable)</span>'}</td><td class="m">${i.qty}</td><td class="m">${money(i.unit_price)}</td><td class="m">${money(i.amount)}</td></tr>`).join("")}</tbody></table>
+     <div class="totals"><div><span>Subtotal</span><span class="num">${money(d.subtotal)}</span></div>${d.tax ? `<div><span>Sales tax (${d.tax_rate}%)</span><span class="num">${money(d.tax)}</span></div>` : ""}
+       <div><span>Total</span><span class="num">${money(d.total)}</span></div>${d.paid ? `<div><span>Paid</span><span class="num">−${money(d.paid)}</span></div>` : ""}<div class="due"><span>Balance due</span><span class="num">${money(d.balance)}</span></div></div>
+-    ${d.notes ? `<p style="margin-top:28px;white-space:pre-wrap">${esc(d.notes)}</p>` : ""}${co.invoice_footer ? `<p class="muted" style="margin-top:20px">${esc(co.invoice_footer)}</p>` : ""}</div>${payTable(d, "invoice")}${await attachPanel("invoice", d.id)}`;
++    ${invoiceJobBlock(d)}${d.notes ? `<p style="margin-top:28px;white-space:pre-wrap">${esc(d.notes)}</p>` : ""}${co.invoice_footer ? `<p class="muted" style="margin-top:20px">${esc(co.invoice_footer)}</p>` : ""}</div>${payTable(d, "invoice")}${await attachPanel("invoice", d.id)}`;
+ });
+ 
+ const projectSel = (sel) => FS("Project (optional)", "project_id", opts(S.projects.filter((p) => p.status === "active" || String(p.id) === String(sel)), "id", "name", sel, "— none —"));
+diff --git a/VAccounting/tests_api.py b/VAccounting/tests_api.py
+index a83ed38..ed57a9c 100644
+--- a/VAccounting/tests_api.py
++++ b/VAccounting/tests_api.py
+@@ -1,5 +1,5 @@
+ """End-to-end API tests. Run: python3 tests_api.py   (starts its own server on a temp DB)"""
+-import datetime as _dt, json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error, http.cookiejar
++import datetime as _dt, re, json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error, http.cookiejar
+ 
+ PORT = 8765
+ tmp = tempfile.mkdtemp()
+@@ -456,6 +456,64 @@ try:
+     s, pgs = a.call("GET", f"/api/projects/{jb['id']}"); pid_ = pgs["progress"][0]["id"]; s, r = a.call("DELETE", f"/api/progress/{pid_}"); check("delete a progress entry", s == 200)
+     s, r = a.call("DELETE", f"/api/projects/{jb['id']}"); check("job with history cannot be deleted", s == 409)
+ 
++    # ---- workers / 1099
++    s, ws = a.call("GET", "/api/workers?year=2026"); names = {w["name"]: w for w in ws["workers"]}
++    check("job payments created worker records automatically", {"Mike", "Carlos", "Dan"} <= set(names), list(names))
++    check("cash worker tracked: Carlos 150 cash, below threshold", names["Carlos"]["paid"] == 150 and names["Carlos"]["cash"] == 150 and names["Carlos"]["status"] == "ok", names["Carlos"])
++    s, nw = a.call("POST", "/api/workers", {"name": "Ana Lopez", "phone": "617-555-0100", "entity_type": "individual", "tax_id": "123-45-6789"}); check("add worker", s == 200, nw)
++    s, r = a.call("POST", "/api/workers", {"name": "ana lopez"}); check("duplicate worker name rejected", s == 409)
++    s, r = a.call("POST", "/api/workers", {"name": "Bad Type", "entity_type": "wizard"}); check("bad entity type rejected", s == 400)
++    s, p1 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-08", "worker_id": nw["id"], "amount": 450, "method": "check"}); check("pay worker by id", s == 200, p1)
++    s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]; check("450 is still below the $500 warning line", ana["status"] == "ok" and ana["paid"] == 450, ana)
++    s, p3 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-08", "worker_id": nw["id"], "amount": 60, "method": "check"}); s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]; check("510 triggers the 'close to $600' warning", ana["status"] == "near", ana)
++    s, p2 = a.call("POST", f"/api/projects/{jb['id']}/labor", {"date": "2026-12-09", "worker_id": nw["id"], "amount": 140, "method": "cash"}); check("second payment", s == 200)
++    s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]
++    check("650 total, no W-9 on file -> flagged: reportable but W-9 missing", ana["status"] == "needs_w9" and ana["paid"] == 650 and ana["cash"] == 140 and ana["jobs"] == 1, ana)
++    check("worker list masks TIN for the list? (admin sees it)", ana["tin"] == "123-45-6789")
++    s, r = a.call("PUT", f"/api/workers/{nw['id']}", {"name": "Ana Lopez", "tax_id": "123-45-6789", "entity_type": "individual", "w9_on_file": True, "w9_date": "2026-12-09"}); check("record W-9", s == 200, r)
++    s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]; check("W-9 on file -> File a 1099-NEC", ana["status"] == "file_1099" and ana["w9_on_file"], ana)
++    check("summary counts what to file", ws["summary"]["to_file"] >= 1, ws["summary"])
++    s, wd = a.call("GET", f"/api/workers/{nw['id']}?year=2026"); check("worker detail: payments by job and method", len(wd["payments"]) == 3 and wd["by_job"][0]["amount"] == 650 and {x["method"] for x in wd["payments"]} == {"check", "cash"}, wd)
++    s, r = a.call("PUT", f"/api/workers/{nw['id']}", {"name": "Ana Lopez", "entity_type": "corporation", "w9_on_file": True}); s, ws = a.call("GET", "/api/workers?year=2026"); ana = [w for w in ws["workers"] if w["id"] == nw["id"]][0]; check("corporation is shown as exempt", ana["status"] == "exempt", ana)
++    s, r = a.call("PUT", f"/api/workers/{nw['id']}", {"name": "Ana Lopez", "tax_id": "123-45-6789", "entity_type": "individual", "w9_on_file": True, "w9_date": "2026-12-09"})
++    s, f = a.call("GET", "/api/reports/1099?year=2026"); row = [x for x in f["rows"] if x["label"] == "Ana Lopez"][0]; check("1099 report shows W-9, cash and status", row["total"] == 650 and row["w9"] == "Yes" and row["cash"] == 140 and "Reportable" in row["flag"], row)
++
++    # ---- change orders
++    s, r = a.call("POST", f"/api/projects/{jb['id']}/changes", {"label": "x", "amount": 0}); check("zero change rejected", s == 400)
++    s, r = a.call("POST", f"/api/projects/{jb['id']}/changes", {"amount": 500}); check("change needs a description", s == 400)
++    s, co1 = a.call("POST", f"/api/projects/{jb['id']}/changes", {"date": "2026-12-10", "label": "Add island", "reason": "Customer asked", "amount": 1500, "add_step": True}); check("approved change order", s == 200, co1)
++    s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("contract 10000 -> 11500, original kept, a step added", jd["contract"] == 11500 and jd["original_contract"] == 10000 and jd["approved_changes"] == 1500 and any("Add island" in m["label"] for m in jd["milestones"]), jd["contract"])
++    s, co2 = a.call("POST", f"/api/projects/{jb['id']}/changes", {"label": "Maybe add lights", "amount": 400, "status": "pending"}); s, jd = a.call("GET", f"/api/projects/{jb['id']}")
++    check("pending change does not touch the contract", jd["contract"] == 11500 and jd["pending_changes"] == 400, jd)
++    s, r = a.call("POST", f"/api/changes/{co2['id']}/approve", {}); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("approving adds it", jd["contract"] == 11900 and jd["pending_changes"] == 0, jd["contract"])
++    s, r = a.call("POST", f"/api/changes/{co2['id']}/approve", {}); check("cannot approve twice", s == 409)
++    s, co3 = a.call("POST", f"/api/projects/{jb['id']}/changes", {"label": "Drop backsplash", "amount": -700}); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("negative change reduces contract", jd["contract"] == 11200, jd["contract"])
++    s, r = a.call("POST", f"/api/projects/{jb['id']}/changes", {"label": "Too much", "amount": -99999}); check("change below zero rejected", s == 400)
++    s, r = a.call("DELETE", f"/api/changes/{co3['id']}"); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("deleting a change reverses it", jd["contract"] == 11900, jd["contract"])
++    s, r = a.call("DELETE", f"/api/changes/{co1['id']}"); s, r2 = a.call("DELETE", f"/api/changes/{co2['id']}"); s, jd = a.call("GET", f"/api/projects/{jb['id']}"); check("back to the original contract", jd["contract"] == 10000 and not jd["changes"], jd["contract"])
++
++    # ---- estimate -> job
++    s, es = a.call("POST", "/api/estimates", {"customer_id": c2["id"], "issue_date": "2026-12-10", "items": [{"description": "Bathroom remodel", "qty": 1, "unit_price": 8000, "account_id": acc["4000"]}]}); check("estimate created", s == 200, es)
++    s, ej = a.call("POST", f"/api/estimates/{es['id']}/to-job", {"start_date": "2027-01-05"}); check("estimate to job", s == 200, ej)
++    s, jd = a.call("GET", f"/api/projects/{ej['project_id']}"); check("job has contract 8000 and a 30/40/30 schedule", jd["contract"] == 8000 and [m["amount"] for m in jd["milestones"]] == [2400, 3200, 2400] and jd["start_date"] == "2027-01-05", jd)
++    s, r = a.call("POST", f"/api/estimates/{es['id']}/to-job", {}); check("estimate cannot become two jobs", s == 409)
++    s, eg = a.call("GET", f"/api/estimates/{es['id']}"); check("estimate is marked accepted and linked", eg["raw_status"] == "accepted" and eg["job_id"] == ej["project_id"], eg.get("raw_status"))
++    s, es2 = a.call("POST", "/api/estimates", {"customer_id": c2["id"], "issue_date": "2026-12-10", "items": [{"description": "Paint", "qty": 1, "unit_price": 1000, "account_id": acc["4000"]}]})
++    s, r = a.call("POST", f"/api/estimates/{es2['id']}/to-job", {"steps": [{"label": "All", "kind": "final", "percent": 50}]}); check("steps must total 100%", s == 400)
++    s, ej2 = a.call("POST", f"/api/estimates/{es2['id']}/to-job", {"steps": [{"label": "Half", "percent": 33.3}, {"label": "Rest", "percent": 66.7}]}); s, jd = a.call("GET", f"/api/projects/{ej2['project_id']}"); check("custom steps add up exactly to the contract", s == 200 and sum(m["amount"] for m in jd["milestones"]) == 1000, jd["milestones"])
++
++    # ---- invoice print data
++    s, inv = a.call("GET", f"/api/invoices/{bl['invoice_id']}"); check("job invoice carries job summary and company letterhead", inv["job"]["name"] == "Kitchen remodel" and inv["job"]["contract"] == 10000 and inv["company"]["name"], inv.get("job"))
++
++    # ---- year-end package
++    import io as _io, zipfile as _zf
++    rq = urllib.request.Request(BASE + "/api/export/year-end?year=2026", headers={"X-Requested-With": "vaccounting"}); rs = a.op.open(rq); xb = rs.read()
++    z = _zf.ZipFile(_io.BytesIO(xb)); wbx = z.read("xl/workbook.xml").decode()
++    check("year-end package is an Excel workbook with all sheets", rs.status == 200 and all(n in wbx for n in ("Profit and Loss", "Balance Sheet", "1099 Workers", "Worker Payments", "Jobs", "Journal")), wbx[:200])
++    sheet = {n: i for i, n in enumerate(re.findall(r'<sheet name="([^"]+)"', wbx), 1)}
++    wsx = z.read(f"xl/worksheets/sheet{sheet['Worker Payments']}.xml").decode(); check("worker payments sheet lists Ana and cash", "Ana Lopez" in wsx and "cash" in wsx)
++    s, r = a.call("GET", "/api/export/year-end?year=1800"); check("bad year rejected", s == 400)
++
+     # login throttle
+     bad = Client()
+     codes = [bad.call("POST", "/api/auth/login", {"email": "ann@x.com", "password": "wrong"})[0] for _ in range(7)]
+diff --git a/VAccounting/tests_ui.py b/VAccounting/tests_ui.py
+index 496e309..69baf28 100644
+--- a/VAccounting/tests_ui.py
++++ b/VAccounting/tests_ui.py
+@@ -116,11 +116,16 @@ try:
+         pg.click("[data-act=credit-invoice]"); pg.fill(".overlay input[name=amount]", "5"); pg.fill(".overlay input[name=reason]", "UI discount"); pg.click(".overlay button[type=submit]")
+         pg.wait_for_selector("tr:has-text('Credit memo')"); check("credit applied", True)
+         open("/tmp/ui-receipt.txt", "w").write("receipt"); pg.set_input_files("input[data-live=att-upload]", "/tmp/ui-receipt.txt"); pg.wait_for_selector("a:has-text('ui-receipt.txt')"); check("attachment uploaded", True)
++        # estimate -> job
++        pg.goto(f"{URL}/#/estimates/new"); pg.wait_for_selector("#doc-form"); pg.select_option("select[name=customer_id]", index=1)
++        pg.fill("#lines input[name=description]", "Fence job"); pg.fill("#lines input[name=unit_price]", "2000"); pg.click("#doc-form button.primary"); pg.wait_for_selector("text=Estimated total")
++        pg.click("[data-act=est-job]"); pg.fill(".overlay input[name=start_date]", "2027-01-10"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Payment steps"); pg.wait_for_selector("text=Final payment")
++        check("estimate became a job with a payment schedule", "$2,000.00" in pg.inner_text("main"))
+         pg.goto(f"{URL}/#/settings?tab=import"); pg.fill("#imp2-text", "name,email\nUI Import Co,ui@import.co"); pg.wait_for_selector("#imp2-preview table"); pg.wait_for_function("!document.querySelector('#imp2-go').disabled")
+         pg.click("#imp2-go"); pg.wait_for_selector("text=Imported 1"); check("CSV import of customers", True)
+         pg.goto(f"{URL}/#/reports/sales-tax"); pg.click("[data-act=tax-pay]"); pg.fill(".overlay input[name=amount]", "25"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Payment recorded"); check("sales tax payment recorded", True)
+         pg.goto(f"{URL}/#/reports/budget"); pg.click("[data-act=edit-budget]"); pg.locator("[data-acc]").first.fill("1000"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Budget saved"); check("budget saved", True)
+-        pg.goto(f"{URL}/#/projects"); pg.click("table tbody tr"); pg.wait_for_selector("text=Cost against budget"); pg.screenshot(path="shots/project.png", full_page=True); check("project detail with budget bar", True)
++        pg.goto(f"{URL}/#/projects"); pg.click("tr:has-text('Beacon Hill office rollout')"); pg.wait_for_selector("text=Cost against budget"); pg.screenshot(path="shots/project.png", full_page=True); check("project detail with budget bar", True)
+         # construction job: contract -> payment step -> bill -> worker pay
+         pg.goto(f"{URL}/#/projects"); pg.click("[data-act=new-project]"); pg.fill(".overlay input[name=name]", "UI Deck Job"); pg.fill(".overlay input[name=contract]", "5000")
+         pg.select_option(".overlay select[name=customer_id]", index=1); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Project saved"); check("new job with contract", True)
+@@ -132,6 +137,23 @@ try:
+         pg.wait_for_selector("text=Payment recorded"); pg.wait_for_selector("td:has-text('UI Worker')"); pg.screenshot(path="shots/job.png", full_page=True); check("worker paid in cash recorded on the job", True)
+         pg.click("[data-act=bill-ms]"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Invoice created"); check("billing a step creates an invoice", True)
+         pg.goto(f"{URL}/#/dashboard"); pg.wait_for_selector("text=Jobs in progress"); check("owner home shows jobs", True)
++        # change order, statement, workers, snap, year-end, language
++        pg.goto(f"{URL}/#/projects"); pg.click("a:has-text('UI Deck Job')"); pg.wait_for_selector("text=Change orders")
++        pg.click("[data-act=add-change]"); pg.fill(".overlay input[name=label]", "Add railing"); pg.fill(".overlay input[name=amount]", "500"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Change recorded")
++        pg.wait_for_selector("td:has-text('Add railing')"); check("change order recorded and contract grew", "$5,500.00" in pg.inner_text("main"))
++        pg.click("a:has-text('Job statement')"); pg.wait_for_selector("text=Current contract total"); check("customer job statement", "Add railing" in pg.inner_text(".doc") and "Original contract" in pg.inner_text(".doc"))
++        pg.goto(f"{URL}/#/workers"); pg.wait_for_selector("a:has-text('UI Worker')"); pg.screenshot(path="shots/workers.png", full_page=True); check("workers page lists the worker", True)
++        pg.click("a:has-text('UI Worker')"); pg.wait_for_selector("text=By job"); check("worker detail shows payments by job", "UI Deck Job" in pg.inner_text("main"))
++        pg.click("[data-act=edit-worker]"); pg.fill(".overlay input[name=tax_id]", "123-45-6789"); pg.check(".overlay input[name=w9_on_file]"); pg.click(".overlay button[type=submit]"); pg.wait_for_selector("text=Saved"); check("W-9 saved", True)
++        pg.goto(f"{URL}/#/workers"); pg.wait_for_selector("[data-act=year-end]")
++        with pg.expect_download() as dl: pg.click("[data-act=year-end]")
++        check("year-end package downloads as xlsx", dl.value.suggested_filename.endswith(".xlsx"))
++        pg.goto(f"{URL}/#/snap"); pg.wait_for_selector("form[data-form=snap]"); pg.fill("input[name=amount]", "12.50"); pg.fill("input[name=payee]", "UI Hardware"); pg.select_option("select[name=account_id]", index=1)
++        open("/tmp/ui-snap.png", "wb").write(bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000001e221bc330000000049454e44ae426082"))
++        pg.set_input_files("input[name=photo]", "/tmp/ui-snap.png"); pg.click(".snap-go"); pg.wait_for_selector("text=Receipt saved"); pg.wait_for_selector("text=Just saved"); check("phone receipt saved with photo", True)
++        pg.goto(f"{URL}/#/dashboard"); pg.wait_for_selector(".owner-tiles"); pg.click("[data-lang=zh]"); pg.wait_for_selector("text=拍收据"); pg.wait_for_selector("text=需要你注意"); pg.screenshot(path="shots/zh-home.png", full_page=True); check("Chinese mode translates the menu and home", True)
++        pg.goto(f"{URL}/#/workers"); pg.wait_for_selector("text=工人和 1099"); check("Chinese mode translates the new pages", True)
++        pg.click("[data-lang=en]"); pg.wait_for_selector("text=Snap a receipt"); check("switch back to English", True)
+         # cash: daily sales, drawer, deposit, count, reports
+         for r, sel in [("cash", "table"), ("cash?tab=drawer", "text=Cash that should be in the drawer"), ("reports/receipts", "tr.k-grand"), ("reports/cash-control", "tr.k-grand")]:
+             pg.goto(f"{URL}/#/{r}"); pg.wait_for_selector(sel, timeout=5000); check(f"page /{r}", True)

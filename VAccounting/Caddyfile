@@ -1,0 +1,6 @@
+# HTTPS reverse proxy. Caddy gets and renews the certificate by itself.
+# Set DOMAIN in a file named .env next to docker-compose.https.yml, e.g.  DOMAIN=books.example.com
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy vaccounting:8000
+}
